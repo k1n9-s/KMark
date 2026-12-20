@@ -2,8 +2,8 @@
 1 ICON "kmark.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,4,0,0
+PRODUCTVERSION 1,4,0,0
 FILEFLAGSMASK 0x3f
 FILEFLAGS 0x0
 FILEOS 0x40004
@@ -16,11 +16,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "KMark"
             VALUE "FileDescription", "KMark - 所见即所得 Markdown 编辑器"
-            VALUE "FileVersion", "1.3.0.0"
+            VALUE "FileVersion", "1.4.0.0"
             VALUE "InternalName", "KMark"
             VALUE "OriginalFilename", "KMark.exe"
             VALUE "ProductName", "KMark"
-            VALUE "ProductVersion", "1.3.0"
+            VALUE "ProductVersion", "1.4.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -18,7 +18,7 @@
   let dirty = false;
   let toastTimer = null;
   let currentFile = '';
-  let appVersion = '1.3.0';
+  let appVersion = '1.4.0';
   let isComposing = false;
 
   // 代码区把空白也按原样渲染（pre 默认会丢行尾空格；pre-wrap 可自动折行）
@@ -132,6 +132,8 @@
   /* ---------- 宿主通信 ---------- */
   bridge('ping', { ua: navigator.userAgent.slice(0, 40) });
   function bridge(action, data) {
+    // 自测探针：临时接管 IPC 发送，便于断言发出的请求而不真正惊动宿主
+    if (typeof window.__kmarkIpcSpy === 'function') { window.__kmarkIpcSpy(action, data); return; }
     const msg = JSON.stringify({ action, data });
     if (window.ipc && window.ipc.postMessage) {
       window.ipc.postMessage(msg);
@@ -1271,6 +1273,7 @@
   let imgTools = null;
   let imgSizeEl = null;
   let imgResetBtn = null;
+  let imgViewBtn = null;
 
   function imgToolsEl() {
     if (imgTools) return imgTools;
@@ -1278,8 +1281,48 @@
     if (imgTools) {
       imgSizeEl = imgTools.querySelector('.it-size');
       imgResetBtn = imgTools.querySelector('.it-reset');
+      imgViewBtn = imgTools.querySelector('.it-view');
     }
     return imgTools;
+  }
+
+  /* ---------- 图片预览：双击图片（或点「查看大图」）在独立窗口展示完整图片 ----------
+   * 预览窗口由宿主创建，可滚轮缩放、拖动平移、适应窗口 / 1:1、Esc 关闭。
+   * 这里只负责把图片的显示地址、标题与原始尺寸交给宿主。
+   */
+  function imageViewerPayload(img) {
+    if (!img || img.tagName !== 'IMG') return null;
+    const src = img.currentSrc || img.getAttribute('src') || '';
+    if (!src) return null;
+    const mdSrc = img.getAttribute('data-md-src') || '';
+    const alt = (img.getAttribute('data-md-alt') || img.getAttribute('alt') || '').trim();
+    let title = (img.getAttribute('data-md-title') || '').trim() || alt;
+    if (!title && mdSrc) {
+      // 没有标题和替代文字时，用地址里的文件名兜底（去掉查询串并解码 %XX）
+      const clean = mdSrc.split(/[?#]/)[0];
+      const name = clean.split(/[\\/]/).pop() || '';
+      try { title = decodeURIComponent(name); } catch (_) { title = name; }
+    }
+    return {
+      src: src,
+      title: title || '图片预览',
+      mdSrc: mdSrc,
+      width: img.naturalWidth || 0,
+      height: img.naturalHeight || 0,
+      theme: document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'
+    };
+  }
+
+  function openImageViewer(img) {
+    if (!img || img.tagName !== 'IMG') return false;
+    if (img.getAttribute('data-img-state') !== 'ok' || !(img.currentSrc || img.getAttribute('src'))) {
+      toast('图片尚未加载完成，请稍后再试');
+      return false;
+    }
+    const payload = imageViewerPayload(img);
+    if (!payload) return false;
+    bridge('openImageViewer', payload);
+    return true;
   }
 
   // 纯计算：按手柄方向与拖动位移算新的显示宽度（等比缩放、夹取上下限、接近原宽时吸附 100%）
@@ -1452,6 +1495,17 @@
     if (imgResetBtn) {
       imgResetBtn.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); resetSelectedImageSize(); });
     }
+    if (imgViewBtn) {
+      imgViewBtn.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); openImageViewer(selectedImg); });
+    }
+    // 双击图片：在独立窗口展示完整图片（加载中的占位与失败块不触发）
+    editor.addEventListener('dblclick', function (e) {
+      const img = e.target && e.target.tagName === 'IMG' ? e.target : null;
+      if (!img || !editor.contains(img)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openImageViewer(img);
+    });
     // 双击手柄恢复原始大小；刚拖动完紧跟着的第二次点击不算双击，避免连续拖动被误重置
     let lastDragEnd = 0, lastDragMoved = false;
     box.addEventListener('dblclick', function (e) {
@@ -4135,6 +4189,38 @@
             getMarkdown() === '![a](a.png)', getMarkdown());
       deselectImage();
       check('图片取消选中: 浮层隐藏', !itools.classList.contains('on') && !timg.classList.contains('img-selected'));
+      // 5d. 图片双击预览：组装预览信息 + 双击图片 / 点「查看大图」请求宿主打开独立窗口
+      editor.innerHTML = '<p><img alt="示意图" src="' + tinyGif + '" data-md-src="images/示例 图.png" data-md-alt="示意图" data-md-title="标题" data-img-state="ok" draggable="false"></p>';
+      const vimg = editor.querySelector('img');
+      const vp = imageViewerPayload(vimg);
+      check('图片预览: 组装标题/尺寸/主题', !!vp && vp.src === tinyGif && vp.title === '标题' &&
+            vp.mdSrc === 'images/示例 图.png' && vp.width === (vimg.naturalWidth || 0) && vp.height === (vimg.naturalHeight || 0) &&
+            (vp.theme === 'dark' || vp.theme === 'light'));
+      vimg.removeAttribute('data-md-title');
+      check('图片预览: 无标题时用替代文字', imageViewerPayload(vimg).title === '示意图');
+      vimg.setAttribute('data-md-alt', ''); vimg.alt = '';
+      check('图片预览: 无标题无替代文字时用文件名', imageViewerPayload(vimg).title === '示例 图.png');
+      vimg.setAttribute('data-md-src', 'images/%E7%A4%BA%E4%BE%8B.png');
+      check('图片预览: 文件名按 URL 编码解码', imageViewerPayload(vimg).title === '示例.png');
+      const vlog = [];
+      window.__kmarkIpcSpy = function (a, d) { vlog.push({ action: a, data: d }); };
+      vimg.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      const vreq = vlog.filter(function (x) { return x.action === 'openImageViewer'; }).pop();
+      check('图片预览: 双击图片请求打开独立窗口', !!vreq && vreq.data.src === tinyGif &&
+            typeof vreq.data.width === 'number' && typeof vreq.data.height === 'number' && vreq.data.title === '示例.png');
+      vlog.length = 0;
+      selectImage(vimg);
+      const iview = itools.querySelector('.it-view');
+      check('图片预览: 尺寸条带「查看大图」按钮', !!iview && iview.textContent === '查看大图');
+      iview.click();
+      check('图片预览: 点击查看大图按钮同样触发', vlog.some(function (x) { return x.action === 'openImageViewer'; }));
+      vlog.length = 0;
+      vimg.setAttribute('data-img-state', 'loading');
+      vimg.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      check('图片预览: 加载中的图片双击不触发', !vlog.some(function (x) { return x.action === 'openImageViewer'; }));
+      window.__kmarkIpcSpy = null;
+      deselectImage();
+      editor.innerHTML = '<p><br></p>';
       imgCache.clear();
       imgWaiters.clear(); imgReqInfo.clear();
 

@@ -3,16 +3,18 @@
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tao::{
+    dpi::{LogicalSize, PhysicalPosition},
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoop, EventLoopProxy},
+    event_loop::{ControlFlow, EventLoop, EventLoopProxy, EventLoopWindowTarget},
     platform::windows::WindowBuilderExtWindows,
-    window::WindowBuilder,
+    window::{Window, WindowBuilder, WindowId},
 };
 use wry::{WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 use windows::core::{Interface, HSTRING};
@@ -38,6 +40,8 @@ const DEFAULT_MD: &str = "# 欢迎使用 KMark\n\n这是一个真正所见即所
 #[derive(Debug)]
 enum UserEvent {
     Ipc(String),
+    /// 图片预览窗口发来的消息（vid 区分是哪一个预览窗口）
+    ViewerIpc { vid: u64, msg: String },
     PdfDone(bool),
     Quit,
     /// 更新检查完成：Ok(版本信息) / Err({ error, silent })
@@ -794,6 +798,123 @@ fn build_webview(window: &tao::window::Window, html: &str, proxy: &EventLoopProx
         .build(window)
 }
 
+/* ============================================================
+ * 图片预览独立窗口：在编辑区双击图片后弹出，可缩放、拖动、适应窗口查看完整图片。
+ * 预览窗口与主窗口共用同一个事件循环；预览页只加载一个小外壳（WebView2 的
+ * NavigateToString 有 2MB 上限，图片 data URL 不能直接塞进 HTML），
+ * 页面就绪（ready）后由宿主把图片地址单独下发。
+ * ============================================================ */
+
+const VIEWER_HTML: &str = include_str!("../web/viewer.html");
+
+struct ViewerWin {
+    vid: u64,
+    win_id: WindowId,
+    /// 持有窗口本体：移出列表即销毁窗口
+    _window: Window,
+    webview: WebView,
+}
+
+struct ViewerPayload {
+    src: String,
+    title: String,
+}
+
+#[derive(Default)]
+struct Viewers {
+    wins: Vec<ViewerWin>,
+    next_id: u64,
+    /// 预览页发来 ready 之前暂存的图片信息
+    pending: HashMap<u64, ViewerPayload>,
+}
+
+/// 预览窗口初始大小：原图能完整放下就按原图（留出工具栏与边距），过大按比例缩进 1280×900，过小给一个舒适的最小尺寸
+fn viewer_window_size(nat_w: f64, nat_h: f64) -> (f64, f64) {
+    const MAX_W: f64 = 1280.0;
+    const MAX_H: f64 = 900.0;
+    const MIN_W: f64 = 520.0;
+    const MIN_H: f64 = 420.0;
+    const PAD_W: f64 = 56.0;    // 左右各 28px 留白
+    const CHROME_H: f64 = 112.0; // 顶部工具栏 66px + 底部提示条 46px
+    if !(nat_w.is_finite() && nat_h.is_finite()) || nat_w <= 0.0 || nat_h <= 0.0 {
+        return (900.0, 660.0);
+    }
+    let s = ((MAX_W - PAD_W) / nat_w).min((MAX_H - CHROME_H) / nat_h).min(1.0);
+    let w = (nat_w * s + PAD_W).clamp(MIN_W, MAX_W);
+    let h = (nat_h * s + CHROME_H).clamp(MIN_H, MAX_H);
+    (w.round(), h.round())
+}
+
+fn open_image_viewer(
+    target: &EventLoopWindowTarget<UserEvent>,
+    viewers: &Rc<RefCell<Viewers>>,
+    main_window: &Window,
+    proxy: &EventLoopProxy<UserEvent>,
+    data: &Value,
+    dark: bool,
+) -> Result<(), String> {
+    let src = data.get("src").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if src.is_empty() { return Err("图片尚未加载完成".to_string()); }
+    let title = data.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let title = if title.is_empty() { "图片预览".to_string() } else { title };
+    let nat_w = data.get("width").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let nat_h = data.get("height").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let (w, h) = viewer_window_size(nat_w, nat_h);
+
+    let icon = tao::window::Icon::from_rgba(ICON_32_RGBA.to_vec(), 32, 32).ok();
+    let window = WindowBuilder::new()
+        .with_title(format!("{} - 图片预览", title))
+        .with_inner_size(LogicalSize::new(w, h))
+        .with_min_inner_size(LogicalSize::new(420.0, 300.0))
+        .with_window_icon(icon.clone())
+        .with_taskbar_icon(icon)
+        .build(target)
+        .map_err(|e| format!("无法创建预览窗口：{:?}", e))?;
+
+    // 居中于主窗口
+    if let Ok(mp) = main_window.outer_position() {
+        let ms = main_window.outer_size();
+        let scale = main_window.scale_factor();
+        let pw = (w * scale).round() as i32;
+        let ph = (h * scale).round() as i32;
+        let x = mp.x + (ms.width as i32 - pw) / 2;
+        let y = mp.y + (ms.height as i32 - ph) / 2;
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+
+    let vid = {
+        let mut vs = viewers.borrow_mut();
+        vs.next_id += 1;
+        vs.next_id
+    };
+    let html = VIEWER_HTML.replace("__THEME__", if dark { "dark" } else { "light" });
+    let ipc_proxy = proxy.clone();
+    let webview = WebViewBuilder::new()
+        .with_html(html)
+        .with_additional_browser_args("--disable-gpu --no-sandbox")
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            let _ = ipc_proxy.send_event(UserEvent::ViewerIpc { vid, msg: req.into_body() });
+        })
+        .build(&window)
+        .map_err(|e| format!("无法创建预览页面：{:?}", e))?;
+
+    let win_id = window.id();
+    let mut vs = viewers.borrow_mut();
+    vs.pending.insert(vid, ViewerPayload { src, title });
+    vs.wins.push(ViewerWin { vid, win_id, _window: window, webview });
+    Ok(())
+}
+
+/// 关闭并移除满足条件的预览窗口（窗口本体移出列表后随之销毁）
+fn close_viewer_by(viewers: &Rc<RefCell<Viewers>>, pred: impl Fn(&ViewerWin) -> bool) {
+    let mut vs = viewers.borrow_mut();
+    if let Some(pos) = vs.wins.iter().position(|w| pred(w)) {
+        let w = vs.wins.remove(pos);
+        vs.pending.remove(&w.vid);
+        drop(w);
+    }
+}
+
 fn main() {
     // 关联 .md 双击 / "打开方式" / 拖到 exe 上：命令行会带上文件路径
     let startup_file = startup_file_arg();
@@ -862,11 +983,31 @@ fn main() {
         }
     };
     let wv_loop = Rc::new(webview);
+    let viewers: Rc<RefCell<Viewers>> = Rc::new(RefCell::new(Viewers::default()));
+    // 主窗口移入事件循环闭包：创建预览窗口时用来居中与区分关闭事件
+    let main_window = window;
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, event_loop_target, control_flow| {
         match event {
             Event::UserEvent(UserEvent::Ipc(msg)) => {
-                handle_message(&wv_loop, &msg, &state, selftest, &proxy_for_pdf);
+                handle_message(&wv_loop, &msg, &state, selftest, &proxy_for_pdf, event_loop_target, &viewers, &main_window);
+            }
+            Event::UserEvent(UserEvent::ViewerIpc { vid, msg }) => {
+                let v: Value = serde_json::from_str(&msg).unwrap_or(Value::Null);
+                match v.get("action").and_then(|x| x.as_str()).unwrap_or("") {
+                    "ready" => {
+                        // 预览页外壳已就绪：把暂存的图片地址下发过去
+                        let payload = viewers.borrow_mut().pending.remove(&vid);
+                        if let Some(p) = payload {
+                            let vs = viewers.borrow();
+                            if let Some(win) = vs.wins.iter().find(|w| w.vid == vid) {
+                                reply(&win.webview, "viewerImage", json!({ "src": p.src, "title": p.title }));
+                            }
+                        }
+                    }
+                    "close" => close_viewer_by(&viewers, |w| w.vid == vid),
+                    _ => {}
+                }
             }
             Event::UserEvent(UserEvent::PdfDone(ok)) => {
                 reply(&wv_loop, "toast", json!(if ok { "PDF 已导出" } else { "PDF 导出失败" }));
@@ -914,10 +1055,18 @@ fn main() {
                 *control_flow = ControlFlow::Exit;
                 return;
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                *control_flow = ControlFlow::Exit;
-                return;
-            }
+            Event::WindowEvent { window_id, event, .. } => match event {
+                WindowEvent::CloseRequested => {
+                    if window_id == main_window.id() {
+                        // 关闭主窗口即退出程序（预览窗口随进程一并结束）
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                    // 关闭某个图片预览窗口：只销毁它自己
+                    close_viewer_by(&viewers, |w| w.win_id == window_id);
+                }
+                _ => {}
+            },
             _ => {}
         }
         // 轮询"第二实例转交的打开文件请求"：双击另一个 .md 时当前窗口直接切过去
@@ -1003,7 +1152,16 @@ fn open_external_file(wv: &WebView, st: &Rc<RefCell<State>>, path: &Path) {
     }
 }
 
-fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bool, pdf_proxy: &EventLoopProxy<UserEvent>) {
+fn handle_message(
+    wv: &WebView,
+    raw: &str,
+    st: &Rc<RefCell<State>>,
+    selftest: bool,
+    pdf_proxy: &EventLoopProxy<UserEvent>,
+    target: &EventLoopWindowTarget<UserEvent>,
+    viewers: &Rc<RefCell<Viewers>>,
+    main_window: &Window,
+) {
     let proxy = pdf_proxy;
     let v: Value = match serde_json::from_str(raw) { Ok(x) => x, Err(_) => return };
     let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
@@ -1127,6 +1285,13 @@ fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bo
                     }
                     Err(msg) => { reply(wv, "pickedImage", json!({ "ok": false, "error": msg })); }
                 }
+            }
+        }
+        "openImageViewer" => {
+            // 双击图片 / 点「查看大图」：弹出独立窗口展示完整图片
+            let dark = st.borrow().dark;
+            if let Err(msg) = open_image_viewer(target, viewers, main_window, proxy, &data, dark) {
+                reply(wv, "toast", json!(msg));
             }
         }
         "autosave" => {
@@ -1405,6 +1570,22 @@ mod tests {
         let abs = image_md_src(&outside, Some(&doc));
         assert!(abs.ends_with("outside.png") && (abs.contains(":/") || abs.starts_with("//")));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn viewer_window_size_fits_image_and_clamps() {
+        // 小图：不小于最小窗口
+        assert_eq!(viewer_window_size(200.0, 120.0), (520.0, 420.0));
+        // 中等图：原图尺寸 + 左右留白 / 顶部工具栏 + 底部提示条
+        assert_eq!(viewer_window_size(800.0, 600.0), (856.0, 712.0));
+        // 超大图：按比例缩进 1280×900
+        let (w, h) = viewer_window_size(4000.0, 3000.0);
+        assert!(w <= 1280.0 && h <= 900.0 && w >= 1000.0 && h >= 780.0, "{} {}", w, h);
+        // 竖长图：高度受限
+        let (w, h) = viewer_window_size(600.0, 5000.0);
+        assert!(h <= 900.0 && h >= 800.0 && w >= 520.0 && w <= 700.0, "{} {}", w, h);
+        // 未知尺寸：默认窗口
+        assert_eq!(viewer_window_size(0.0, 0.0), (900.0, 660.0));
     }
 
     #[test]

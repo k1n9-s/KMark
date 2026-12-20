@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="__THEME__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>图片预览 - KMark</title>
+<style>
+/* ============================================================
+   KMark · 图片预览窗口（「寒霜 Frost」视觉体系）
+   独立窗口：默认按窗口大小完整显示图片；滚轮缩放、拖动平移、
+   双击切换 100% / 适应窗口，Esc 关闭。
+   ============================================================ */
+:root{
+  --font-ui:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+  --font-mono:"Cascadia Code","Cascadia Mono",Consolas,"JetBrains Mono","Courier New",monospace;
+  --bg:#070d13; --bar:rgba(13,23,33,.84); --text:#d7e3ee; --heading:#f1f7fd; --weak:#8296a9; --faint:#5a6d80;
+  --border:#1c2836; --border-strong:#2b3c4f; --hover:rgba(124,204,255,.1); --hover-strong:rgba(124,204,255,.18);
+  --accent:#62d0ff; --accent-2:#3ee0c4; --accent-soft:rgba(98,208,255,.14); --accent-line:rgba(98,208,255,.42); --accent-ink:#04131d;
+  --danger:#ff8095; --danger-bg:rgba(255,90,110,.18); --danger-line:rgba(255,90,110,.4);
+  --shadow:rgba(0,0,0,.6);
+  --check-a:#0b131c; --check-b:#0e1822;
+}
+html[data-theme="light"]{
+  --bg:#e7eef5; --bar:rgba(255,255,255,.88); --text:#243444; --heading:#0f1e2c; --weak:#5f7387; --faint:#8b9bad;
+  --border:#d9e3ed; --border-strong:#bfd0df; --hover:rgba(12,130,190,.08); --hover-strong:rgba(12,130,190,.14);
+  --accent:#0b8fd0; --accent-2:#0eaa96; --accent-soft:rgba(11,143,208,.1); --accent-line:rgba(11,143,208,.4); --accent-ink:#ffffff;
+  --danger:#c62a43; --danger-bg:rgba(198,42,67,.12); --danger-line:rgba(198,42,67,.34);
+  --shadow:rgba(21,48,76,.26);
+  --check-a:#dde7f0; --check-b:#edf3f9;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overflow:hidden}
+body{
+  background:var(--bg); color:var(--text); font-family:var(--font-ui); font-size:13px;
+  -webkit-font-smoothing:antialiased; user-select:none; -webkit-user-select:none;
+}
+
+/* 画布：淡棋盘格背景，透明图片也能看清边界 */
+#stage{
+  position:absolute; inset:0; overflow:hidden; cursor:grab; touch-action:none;
+  background-color:var(--check-b);
+  background-image:
+    linear-gradient(45deg, var(--check-a) 25%, transparent 25%, transparent 75%, var(--check-a) 75%),
+    linear-gradient(45deg, var(--check-a) 25%, transparent 25%, transparent 75%, var(--check-a) 75%);
+  background-size:28px 28px;
+  background-position:0 0, 14px 14px;
+}
+#stage.dragging{cursor:grabbing}
+#stage img{
+  position:absolute; left:0; top:0; max-width:none; max-height:none; display:block;
+  transform-origin:0 0; will-change:transform;
+  user-select:none; -webkit-user-select:none; -webkit-user-drag:none; pointer-events:none;
+  border-radius:2px; box-shadow:0 22px 64px var(--shadow);
+}
+
+/* 顶部悬浮工具栏 */
+#bar{
+  position:absolute; top:14px; left:50%; transform:translateX(-50%);
+  display:flex; align-items:center; gap:8px; max-width:calc(100vw - 28px);
+  padding:6px 8px 6px 16px; border-radius:999px; z-index:10;
+  background:var(--bar); border:1px solid var(--border-strong);
+  box-shadow:0 14px 36px var(--shadow), inset 0 1px 0 rgba(255,255,255,.06);
+  -webkit-backdrop-filter:blur(16px); backdrop-filter:blur(16px);
+}
+#v-title{
+  font-weight:600; color:var(--heading); font-size:13px; letter-spacing:.01em;
+  max-width:260px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+#v-dims{
+  font-family:var(--font-mono); font-variant-numeric:tabular-nums; font-size:11.5px; color:var(--weak);
+  white-space:nowrap;
+}
+#bar .sep{width:1px; height:18px; background:var(--border-strong); flex:0 0 1px; margin:0 2px}
+#bar button{
+  -webkit-appearance:none; appearance:none; background:transparent; color:var(--text);
+  border:1px solid transparent; border-radius:999px; height:28px; min-width:28px; padding:0 10px;
+  font:inherit; font-size:12.5px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center;
+  white-space:nowrap; transition:background .12s, border-color .12s, color .12s;
+}
+#bar button:hover{background:var(--hover-strong); color:var(--heading)}
+#bar button:active{background:var(--accent-soft)}
+#bar button:focus-visible{outline:none; box-shadow:0 0 0 3px var(--accent-soft)}
+#bar button.active{background:var(--accent-soft); color:var(--accent); border-color:var(--accent-line)}
+#v-zoom-in,#v-zoom-out{font-size:16px; line-height:1; padding:0; font-weight:500}
+#v-zoom-pct{
+  font-family:var(--font-mono); font-variant-numeric:tabular-nums; min-width:60px;
+  color:var(--heading); font-size:12px; padding:0 8px;
+}
+#v-close{font-size:13px; padding:0 11px}
+#v-close:hover{background:var(--danger-bg); color:var(--danger); border-color:var(--danger-line)}
+
+/* 底部操作提示 */
+#hint{
+  position:absolute; left:50%; bottom:16px; transform:translateX(-50%);
+  padding:6px 14px; border-radius:999px; white-space:nowrap; pointer-events:none; z-index:10;
+  background:var(--bar); border:1px solid var(--border); color:var(--weak); font-size:12px;
+  -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px);
+  transition:opacity .45s ease;
+}
+#hint.fade{opacity:0}
+#hint b{color:var(--text); font-weight:600}
+#hint kbd{
+  font-family:var(--font-mono); font-size:11px; color:var(--text); background:var(--accent-soft);
+  border-radius:5px; padding:1px 6px; margin:0 2px;
+}
+
+/* 加载 / 错误状态 */
+#status{
+  position:absolute; inset:0; display:none; align-items:center; justify-content:center; flex-direction:column;
+  gap:10px; z-index:5; color:var(--weak); font-size:13px; pointer-events:none;
+}
+#status.on{display:flex}
+#status .st-ic{
+  width:44px; height:44px; border-radius:14px; display:flex; align-items:center; justify-content:center;
+  background:var(--accent-soft); border:1px solid var(--accent-line); color:var(--accent); font-size:20px;
+}
+#status .st-ic.spin{animation:kv-spin 1.1s linear infinite}
+#status.err .st-ic{background:var(--danger-bg); border-color:var(--danger-line); color:var(--danger)}
+@keyframes kv-spin{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<div id="stage">
+  <img id="v-img" alt="" draggable="false">
+</div>
+<div id="bar">
+  <span id="v-title">图片预览</span>
+  <span id="v-dims"></span>
+  <span class="sep"></span>
+  <button id="v-zoom-out" type="button" title="缩小（-）" aria-label="缩小">−</button>
+  <button id="v-zoom-pct" type="button" title="点击查看 100% 原始大小">100%</button>
+  <button id="v-zoom-in" type="button" title="放大（+）" aria-label="放大">+</button>
+  <button id="v-fit" type="button" title="完整显示整张图片（0）">适应窗口</button>
+  <button id="v-actual" type="button" title="按原始像素 1:1 显示（1）">1:1</button>
+  <span class="sep"></span>
+  <button id="v-close" type="button" title="关闭预览（Esc）" aria-label="关闭">✕</button>
+</div>
+<div id="hint"><b>滚轮</b> 缩放 · <b>拖动</b> 平移 · <b>双击</b> 切换 100% · <kbd>Esc</kbd> 关闭</div>
+<div id="status">
+  <div class="st-ic" id="st-ic">⏳</div>
+  <div id="status-text">正在加载图片…</div>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  var stage = document.getElementById('stage');
+  var img = document.getElementById('v-img');
+  var titleEl = document.getElementById('v-title');
+  var dimsEl = document.getElementById('v-dims');
+  var pctEl = document.getElementById('v-zoom-pct');
+  var fitBtn = document.getElementById('v-fit');
+  var actualBtn = document.getElementById('v-actual');
+  var statusEl = document.getElementById('status');
+  var stIc = document.getElementById('st-ic');
+  var stText = document.getElementById('status-text');
+  var hintEl = document.getElementById('hint');
+
+  var MIN_SCALE = 0.02, MAX_SCALE = 16;
+  var natW = 0, natH = 0;
+  var scale = 1, fitScale = 1, tx = 0, ty = 0;
+  var mode = 'fit';          // 'fit' 适应窗口 | 'manual' 手动缩放/平移
+  var drag = null;
+  var lastPanEnd = 0;
+  var hintTimer = null;
+
+  function send(action, data) {
+    var msg = JSON.stringify({ action: action, data: data || {} });
+    if (window.ipc && window.ipc.postMessage) window.ipc.postMessage(msg);
+    else if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(msg);
+  }
+
+  function stageSize() {
+    return { w: stage.clientWidth, h: stage.clientHeight };
+  }
+
+  function hideHint() {
+    clearTimeout(hintTimer);
+    hintEl.classList.add('fade');
+  }
+
+  function clampScale(v) { return Math.max(MIN_SCALE, Math.min(MAX_SCALE, v)); }
+
+  // 可用显示区域：四周留白，顶部避开工具栏、底部避开提示条
+  var PAD_X = 28, PAD_TOP = 66, PAD_BOTTOM = 46;
+
+  // 适应窗口的缩放比：完整显示整张图片（小图不放大，保持 100%）
+  function computeFit() {
+    if (!natW || !natH) return 1;
+    var s = stageSize();
+    var fw = Math.max(40, s.w - PAD_X * 2);
+    var fh = Math.max(40, s.h - PAD_TOP - PAD_BOTTOM);
+    return Math.min(1, fw / natW, fh / natH);
+  }
+
+  function render() {
+    img.style.transform = 'translate(' + tx.toFixed(2) + 'px,' + ty.toFixed(2) + 'px) scale(' + scale.toFixed(5) + ')';
+    pctEl.textContent = Math.round(scale * 100) + '%';
+    fitBtn.classList.toggle('active', mode === 'fit');
+    actualBtn.classList.toggle('active', mode === 'manual' && Math.abs(scale - 1) < 0.005);
+  }
+
+  function center() {
+    var s = stageSize();
+    var fw = s.w - PAD_X * 2;
+    var fh = s.h - PAD_TOP - PAD_BOTTOM;
+    tx = PAD_X + (fw - natW * scale) / 2;
+    ty = PAD_TOP + (fh - natH * scale) / 2;
+  }
+
+  function applyFit() {
+    if (!natW || !natH) return;
+    fitScale = computeFit();
+    scale = fitScale;
+    mode = 'fit';
+    center();
+    render();
+  }
+
+  // 以画布上的 (cx, cy) 为锚点缩放到 nextScale：锚点下的图像位置保持不动
+  function zoomAt(cx, cy, nextScale) {
+    var ns = clampScale(nextScale);
+    if (!natW || Math.abs(ns - scale) < 1e-6) return;
+    tx = cx - (cx - tx) * (ns / scale);
+    ty = cy - (cy - ty) * (ns / scale);
+    scale = ns;
+    mode = 'manual';
+    render();
+  }
+
+  function zoomBy(factor) {
+    var s = stageSize();
+    zoomAt(s.w / 2, s.h / 2, scale * factor);
+  }
+
+  function setActual() {
+    if (!natW) return;
+    if (mode === 'fit') { scale = 1; mode = 'manual'; center(); render(); return; }
+    var s = stageSize();
+    zoomAt(s.w / 2, s.h / 2, 1);
+  }
+
+  /* ---------- 拖动平移 ---------- */
+  stage.addEventListener('pointerdown', function (e) {
+    if (e.button !== 0 || !natW) return;
+    drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: tx, oy: ty, moved: false };
+    try { stage.setPointerCapture(e.pointerId); } catch (_) {}
+    stage.classList.add('dragging');
+    hideHint();
+  });
+  stage.addEventListener('pointermove', function (e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    var dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+    if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+    tx = drag.ox + dx;
+    ty = drag.oy + dy;
+    mode = 'manual';
+    render();
+  });
+  function endDrag(e) {
+    if (!drag || (e && e.pointerId !== drag.id)) return;
+    if (drag.moved) lastPanEnd = Date.now();
+    drag = null;
+    stage.classList.remove('dragging');
+  }
+  stage.addEventListener('pointerup', endDrag);
+  stage.addEventListener('pointercancel', endDrag);
+
+  /* ---------- 滚轮缩放（以指针位置为锚点） ---------- */
+  stage.addEventListener('wheel', function (e) {
+    if (!natW) return;
+    e.preventDefault();
+    var rect = stage.getBoundingClientRect();
+    var dy = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaY;
+    var factor = Math.exp(-dy * 0.0015);
+    factor = Math.max(0.5, Math.min(2, factor));
+    zoomAt(e.clientX - rect.left, e.clientY - rect.top, scale * factor);
+    hideHint();
+  }, { passive: false });
+
+  /* ---------- 双击：适应窗口 ⇄ 100% ---------- */
+  stage.addEventListener('dblclick', function (e) {
+    if (!natW) return;
+    if (Date.now() - lastPanEnd < 350) return;
+    e.preventDefault();
+    if (mode === 'fit') {
+      var s = stageSize();
+      if (natW <= s.w && natH <= s.h) {
+        scale = 1; mode = 'manual'; center(); render();
+      } else {
+        var rect = stage.getBoundingClientRect();
+        zoomAt(e.clientX - rect.left, e.clientY - rect.top, 1);
+      }
+    } else {
+      applyFit();
+    }
+    hideHint();
+  });
+
+  window.addEventListener('resize', function () {
+    if (!natW) return;
+    if (mode === 'fit') applyFit();
+    else render();
+  });
+
+  /* ---------- 工具栏按钮 ---------- */
+  document.getElementById('v-zoom-in').addEventListener('click', function () { zoomBy(1.25); hideHint(); });
+  document.getElementById('v-zoom-out').addEventListener('click', function () { zoomBy(0.8); hideHint(); });
+  pctEl.addEventListener('click', function () { setActual(); hideHint(); });
+  fitBtn.addEventListener('click', function () { applyFit(); hideHint(); });
+  actualBtn.addEventListener('click', function () { setActual(); hideHint(); });
+  document.getElementById('v-close').addEventListener('click', function () { send('close', {}); });
+
+  /* ---------- 键盘 ---------- */
+  window.addEventListener('keydown', function (e) {
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    var k = e.key;
+    if (k === 'Escape') { e.preventDefault(); send('close', {}); return; }
+    if (!natW) return;
+    if (k === '+' || k === '=') { e.preventDefault(); zoomBy(1.25); hideHint(); }
+    else if (k === '-' || k === '_') { e.preventDefault(); zoomBy(0.8); hideHint(); }
+    else if (k === '0') { e.preventDefault(); applyFit(); hideHint(); }
+    else if (k === '1') { e.preventDefault(); setActual(); hideHint(); }
+    else if (k === 'ArrowLeft') { e.preventDefault(); tx += 60; mode = 'manual'; render(); }
+    else if (k === 'ArrowRight') { e.preventDefault(); tx -= 60; mode = 'manual'; render(); }
+    else if (k === 'ArrowUp') { e.preventDefault(); ty += 60; mode = 'manual'; render(); }
+    else if (k === 'ArrowDown') { e.preventDefault(); ty -= 60; mode = 'manual'; render(); }
+  });
+
+  /* ---------- 宿主下发图片 ---------- */
+  window.addEventListener('message', function (e) {
+    var msg;
+    try { msg = typeof e.data === 'string' ? JSON.parse(e.data) : e.data; }
+    catch (_) { return; }
+    if (!msg || msg.action !== 'viewerImage' || !msg.data) return;
+    var d = msg.data;
+    var t = d.title || '图片预览';
+    document.title = t + ' - 图片预览';
+    titleEl.textContent = t;
+    titleEl.title = t;
+    statusEl.classList.add('on');
+    statusEl.classList.remove('err');
+    stIc.classList.add('spin');
+    stIc.textContent = '⏳';
+    stText.textContent = '正在加载图片…';
+    img.style.display = 'none';
+    img.referrerPolicy = 'no-referrer';
+    img.onload = function () {
+      img.onload = null; img.onerror = null;
+      natW = img.naturalWidth || 0;
+      natH = img.naturalHeight || 0;
+      img.style.display = '';
+      dimsEl.textContent = natW + ' × ' + natH + ' px';
+      statusEl.classList.remove('on');
+      applyFit();
+    };
+    img.onerror = function () {
+      img.onload = null; img.onerror = null;
+      stIc.classList.remove('spin');
+      stIc.textContent = '⚠';
+      statusEl.classList.add('err');
+      stText.textContent = '图片无法显示，请回到编辑区确认图片是否仍可加载';
+    };
+    img.src = d.src;
+  });
+
+  hintTimer = setTimeout(hideHint, 6000);
+  send('ready', {});
+})();
+</script>
+</body>
+</html>
