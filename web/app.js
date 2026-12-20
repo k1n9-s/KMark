@@ -18,7 +18,7 @@
   let dirty = false;
   let toastTimer = null;
   let currentFile = '';
-  let appVersion = '1.2.0';
+  let appVersion = '1.3.0';
   let isComposing = false;
 
   // 代码区把空白也按原样渲染（pre 默认会丢行尾空格；pre-wrap 可自动折行）
@@ -747,11 +747,52 @@
     if (m) return { src: m[1].trim(), title: (m[2] !== undefined ? m[2] : m[3]) || '' };
     return { src: t, title: '' };
   }
-  // 行内解析：粗体/斜体/删除线/行内代码/链接/图片
+  // 解析 HTML <img ...> 标签属性（双引号/单引号/无引号均可），并解码常见实体
+  function decodeHtmlAttr(v) {
+    return String(v || '').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  }
+  function parseHtmlImgAttrs(raw) {
+    const attrs = {};
+    const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+    let m;
+    while ((m = re.exec(String(raw || '')))) {
+      const v = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : m[4]);
+      attrs[m[1].toLowerCase()] = decodeHtmlAttr(v);
+    }
+    return attrs;
+  }
+  // 图片显示宽度：只接受正数像素（width="400" / width="400px" / style="width:400px"）
+  function parseImgWidthAttr(attrs) {
+    let n = 0;
+    const w = String((attrs && attrs.width) || '').trim();
+    if (/^\d+(?:\.\d+)?(?:px)?$/i.test(w)) n = parseFloat(w);
+    else if (attrs && attrs.style) {
+      const sm = /(?:^|;)\s*width\s*:\s*(\d+(?:\.\d+)?)px/i.exec(String(attrs.style));
+      if (sm) n = parseFloat(sm[1]);
+    }
+    if (!(n > 0)) return '';
+    return String(Math.max(16, Math.round(n)));
+  }
+  // HTML <img> 标签 -> 内部 img 节点（保留原始 src / alt / title / 宽度）
+  function htmlImgTag(raw) {
+    const a = parseHtmlImgAttrs(raw);
+    const src = a.src || '';
+    const alt = a.alt || '';
+    const title = a.title || '';
+    const width = parseImgWidthAttr(a);
+    return '<img alt="' + escapeAttr(alt) + '" src="' + escapeAttr(src) + '" data-md-src="' + escapeAttr(src) +
+      '" data-md-alt="' + escapeAttr(alt) + '"' + (title ? ' data-md-title="' + escapeAttr(title) + '"' : '') +
+      (width ? ' data-md-width="' + width + '"' : '') + '>';
+  }
+  // 行内解析：粗体/斜体/删除线/行内代码/链接/图片（含 HTML <img ...> 写法）
   function inline(s) {
+    // 行内代码与 HTML <img> 先抽出占位：代码里的符号不参与格式解析，<img> 不被转义
+    const codes = [], rawImgs = [];
+    s = String(s).replace(/`([^`]+)`/g, function (_, c) { codes.push(c); return '\u0003' + (codes.length - 1) + '\u0004'; });
+    s = s.replace(/<img\b[^>]*>/gi, function (m) { rawImgs.push(m); return '\u0001' + (rawImgs.length - 1) + '\u0002'; });
     let out = escapeHtml(s);
-    // 行内代码先处理，避免内部符号被误解析
-    out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+    out = out.replace(/\u0003(\d+)\u0004/g, function (_, i) { return '<code>' + escapeHtml(codes[Number(i)]) + '</code>'; });
     out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     out = out.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
     out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
@@ -765,6 +806,7 @@
         (title ? ' data-md-title="' + title + '"' : '') + '>';
     });
     out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+    out = out.replace(/\u0001(\d+)\u0002/g, function (_, i) { return htmlImgTag(rawImgs[Number(i)]); });
     return out;
   }
 
@@ -808,6 +850,14 @@
       // 水平线
       if (/^\s*(---+|\*\*\*+|___+)\s*$/.test(line)) {
         closeList(); out.push('<hr>'); i++; continue;
+      }
+
+      // 内联 HTML 图片（调整过显示大小的图片保存为 <img ... width="400">，也兼容 <p><img ...></p>）
+      m = line.match(/^\s*(?:<p\b[^>]*>\s*)?(<img\b[^>]*>)\s*(?:<\/p>)?\s*$/i);
+      if (m) {
+        closeList();
+        out.push('<p>' + htmlImgTag(m[1]) + '</p>');
+        i++; continue;
       }
 
       // 任务列表 - [ ] / - [x]
@@ -874,7 +924,8 @@
         const nx = lines[i];
         if (/^\s*$/.test(nx) || /^#{1,6}\s/.test(nx) || /^[-*+]\s/.test(nx) ||
             /^\d+\.\s/.test(nx) || /^>\s?/.test(nx) || /^\s*```/.test(nx) ||
-            /^\s*(---+|\*\*\*+|___+)\s*$/.test(nx) || /^\s*\|.*\|\s*$/.test(nx)) break;
+            /^\s*(---+|\*\*\*+|___+)\s*$/.test(nx) || /^\s*\|.*\|\s*$/.test(nx) ||
+            /^\s*(?:<p\b[^>]*>\s*)?<img\b[^>]*>/i.test(nx)) break;
         para.push(nx); i++;
       }
       out.push('<p>' + para.map(inline).join('<br>') + '</p>');
@@ -892,6 +943,12 @@
     const alt = node.getAttribute('data-md-alt') || node.getAttribute('alt') || '';
     const src = node.getAttribute('data-md-src') || node.getAttribute('src') || '';
     const title = node.getAttribute('data-md-title') || '';
+    const width = node.getAttribute('data-md-width') || '';
+    if (/^\d+$/.test(width)) {
+      // 拖动调整过显示大小：写成标准 HTML <img> 标签（Markdown 本身没有尺寸语法），读回时按原宽度显示
+      return '<img src="' + escapeAttr(src) + '" alt="' + escapeAttr(alt) + '"' +
+        (title ? ' title="' + escapeAttr(title) + '"' : '') + ' width="' + width + '">';
+    }
     return '![' + alt + '](' + src + (title ? ' "' + title.replace(/"/g, '\\"') + '"' : '') + ')';
   }
   function htmlInline(el) {
@@ -1009,7 +1066,9 @@
 
   function setMarkdown(md, file) {
     currentFile = file || '';
+    deselectImage();
     editor.innerHTML = markdownToHtml(md || '');
+    applyImgWidths(editor);
     ensureEmptyParagraph();
     hydrateImages(editor);
     updateEmptyState();
@@ -1034,13 +1093,23 @@
   function imgKey(file, src) { return String(file || '') + '\u0000' + String(src || ''); }
   function isRemoteImgSrc(src) { return /^https?:/i.test(src); }
 
-  function makeImgFallback(alt, src, error, title) {
+  // 把 data-md-width 记下的显示宽度应用到图片节点（未调整过的不设置，保持自然尺寸）
+  function applyImgWidths(root) {
+    if (!root || !root.querySelectorAll) return;
+    root.querySelectorAll('img[data-md-width]').forEach(function (img) {
+      const w = parseInt(img.getAttribute('data-md-width'), 10);
+      if (w > 0) { img.style.width = w + 'px'; img.style.height = 'auto'; }
+    });
+  }
+
+  function makeImgFallback(alt, src, error, title, width) {
     const el = document.createElement('span');
     el.className = 'img-fallback';
     el.setAttribute('contenteditable', 'false');
     el.setAttribute('data-md-src', src || '');
     el.setAttribute('data-md-alt', alt || '');
     if (title) el.setAttribute('data-md-title', title);
+    if (width) el.setAttribute('data-md-width', width);
     el.title = '图片无法加载：' + (src || '') + (error ? '\n' + error : '');
     const ic = document.createElement('span'); ic.className = 'img-fallback-ic'; ic.textContent = '⚠';
     const main = document.createElement('span'); main.className = 'img-fallback-main';
@@ -1061,13 +1130,16 @@
       img.alt = alt;
       img.src = info.dataUrl;
       img.title = img.getAttribute('data-md-src') || '';
+      if (selectedImg === img) syncImageTools();
       return;
     }
     const err = (info && info.error) || '加载失败';
     const src = img.getAttribute('data-md-src') || img.getAttribute('src') || '';
     const title = img.getAttribute('data-md-title') || '';
-    const fb = makeImgFallback(alt, src, err, title);
+    const width = img.getAttribute('data-md-width') || '';
+    const fb = makeImgFallback(alt, src, err, title, width);
     if (img.parentNode) img.parentNode.replaceChild(fb, img);
+    if (selectedImg === img) deselectImage();
   }
 
   function requestImage(img, src, file, kind) {
@@ -1097,7 +1169,9 @@
   function hydrateImages(root) {
     if (!root || !root.querySelectorAll) return;
     const file = currentFile || '';
+    applyImgWidths(root);
     root.querySelectorAll('img').forEach(function (img) {
+      img.draggable = false;
       if (img.getAttribute('data-img-hydrated') === '1' || img.getAttribute('data-img-state') === 'ok') return;
       const mdSrc = img.getAttribute('data-md-src') || img.getAttribute('src') || '';
       const alt = img.getAttribute('data-md-alt') || img.getAttribute('alt') || '';
@@ -1119,6 +1193,7 @@
           img.onload = null; img.onerror = null;
           img.alt = alt;
           img.setAttribute('data-img-state', 'ok');
+          if (selectedImg === img) syncImageTools();
         };
         img.onerror = function () {
           img.onerror = null;
@@ -1151,6 +1226,7 @@
     img.setAttribute('data-md-alt', alt);
     img.setAttribute('data-md-src', data.src);
     img.setAttribute('data-img-hydrated', '1');
+    img.draggable = false;
     img.referrerPolicy = 'no-referrer';
     if (data.dataUrl) {
       img.src = data.dataUrl;
@@ -1182,6 +1258,224 @@
     markDirty();
     toast('已插入图片：' + (data.name || data.src));
   }
+
+  /* ---------- 图片选中与拖动调整显示大小 ----------
+   * 点击图片选中，浮出 8 个手柄（四角 + 四边）：拖动按原始宽高比等比缩放，不拉伸变形。
+   * 宽度记在 img 的 data-md-width 上；保存时写成 HTML <img ... width="400">（标准 Markdown 没有尺寸语法），
+   * 未调整过大小的图片仍写 ![..](..)。尺寸浮层挂在 body 上，不污染文档 DOM。
+   */
+  const IMG_MIN_W = 32;
+  const IMG_DRAG_SNAP = 6;      // 距原始宽度 6px 内吸附回 100%
+  let selectedImg = null;
+  let imgDrag = null;
+  let imgTools = null;
+  let imgSizeEl = null;
+  let imgResetBtn = null;
+
+  function imgToolsEl() {
+    if (imgTools) return imgTools;
+    imgTools = document.getElementById('img-tools');
+    if (imgTools) {
+      imgSizeEl = imgTools.querySelector('.it-size');
+      imgResetBtn = imgTools.querySelector('.it-reset');
+    }
+    return imgTools;
+  }
+
+  // 纯计算：按手柄方向与拖动位移算新的显示宽度（等比缩放、夹取上下限、接近原宽时吸附 100%）
+  function computeImgResizeWidth(d, dx, dy) {
+    const dir = d.dir || 'se';
+    const hasX = /[ew]/.test(dir), hasY = /[ns]/.test(dir);
+    let dw = 0;
+    if (hasX && hasY) {
+      const sx = /e$/.test(dir) ? 1 : -1;
+      const sy = /^s/.test(dir) ? 1 : -1;
+      const candX = dx * sx, candY = dy * sy * d.ratio;
+      dw = Math.abs(candX) >= Math.abs(candY) ? candX : candY;
+    } else if (hasX) {
+      dw = dx * (/e$/.test(dir) ? 1 : -1);
+    } else {
+      dw = dy * (/^s/.test(dir) ? 1 : -1) * d.ratio;
+    }
+    let w = Math.round(d.startW + dw);
+    if (d.naturalW && Math.abs(w - d.naturalW) <= IMG_DRAG_SNAP) w = d.naturalW;
+    const minW = d.minW || IMG_MIN_W;
+    const maxW = Math.max(minW, d.maxW || 99999);
+    return Math.max(minW, Math.min(maxW, w));
+  }
+
+  // 图片可用的最大显示宽度 = 纸面内容区宽度（不撑出纸张）
+  function imgMaxWidth() {
+    const cs = getComputedStyle(editor);
+    const w = editor.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+    return Math.max(IMG_MIN_W + 16, Math.floor(w));
+  }
+
+  function syncImageTools() {
+    const box = imgToolsEl();
+    if (!box) return;
+    if (!selectedImg || !selectedImg.isConnected) { deselectImage(); return; }
+    const rect = selectedImg.getBoundingClientRect();
+    const wrapRect = document.getElementById('editor-wrap').getBoundingClientRect();
+    // 图片滚出可视区时隐藏浮层，滚回来再显示
+    const visible = rect.width > 0 && rect.bottom > wrapRect.top + 2 && rect.top < wrapRect.bottom - 2;
+    if (!visible) { box.classList.remove('on'); return; }
+    box.classList.add('on');
+    box.style.left = Math.round(rect.left) + 'px';
+    box.style.top = Math.round(rect.top) + 'px';
+    box.style.width = Math.round(rect.width) + 'px';
+    box.style.height = Math.round(rect.height) + 'px';
+    const w = Math.round(rect.width), h = Math.round(rect.height);
+    const nat = selectedImg.naturalWidth || 0;
+    if (imgSizeEl) {
+      imgSizeEl.textContent = w + ' × ' + h + ' px' + (nat ? ' · ' + Math.round(w / nat * 100) + '%' : '');
+    }
+    if (imgResetBtn) imgResetBtn.disabled = !selectedImg.getAttribute('data-md-width') && !selectedImg.style.width;
+    // 图片上方空间不够时把尺寸条放到下方
+    box.classList.toggle('bar-below', rect.top < 52);
+  }
+
+  function selectImage(img) {
+    if (!img || img.tagName !== 'IMG') return;
+    if (selectedImg === img) { syncImageTools(); return; }
+    if (selectedImg) selectedImg.classList.remove('img-selected');
+    selectedImg = img;
+    img.classList.add('img-selected');
+    img.draggable = false;
+    syncImageTools();
+  }
+  function deselectImage() {
+    if (selectedImg) selectedImg.classList.remove('img-selected');
+    selectedImg = null;
+    imgDrag = null;
+    const box = imgToolsEl();
+    if (box) box.classList.remove('on', 'bar-below');
+    document.body.classList.remove('img-resizing');
+  }
+  function updateSelectedImgWidth(w) {
+    if (!selectedImg) return;
+    selectedImg.style.width = w + 'px';
+    selectedImg.style.height = 'auto';
+  }
+  function resetSelectedImageSize() {
+    const img = selectedImg;
+    if (!img) return;
+    const had = img.getAttribute('data-md-width') || img.style.width;
+    img.removeAttribute('data-md-width');
+    img.style.width = '';
+    img.style.height = '';
+    if (!had) { syncImageTools(); toast('图片已是原始大小'); return; }
+    syncImageTools();
+    markDirty();
+    pushSnapshot();
+    toast('已恢复图片原始大小');
+  }
+  function removeSelectedImage() {
+    const img = selectedImg;
+    if (!img || !img.isConnected) { deselectImage(); return; }
+    const block = img.closest('p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote');
+    deselectImage();
+    img.remove();
+    // 段落里只有图片时，删除后留一个可输入的空段落
+    if (block && block.isConnected && !contentHasAnything(block)) {
+      block.innerHTML = '<br>';
+      placeCaretAtStart(block);
+    }
+    ensureEmptyParagraph();
+    updateEmptyState();
+    buildOutline();
+    markDirty();
+    pushSnapshot();
+  }
+
+  function onImgDragMove(e) {
+    if (!imgDrag || !selectedImg) return;
+    if (e.pointerId !== undefined && imgDrag.pointerId !== undefined && e.pointerId !== imgDrag.pointerId) return;
+    e.preventDefault();
+    const w = computeImgResizeWidth(imgDrag, e.clientX - imgDrag.startX, e.clientY - imgDrag.startY);
+    imgDrag.moved = true;
+    imgDrag.lastW = w;
+    updateSelectedImgWidth(w);
+    syncImageTools();
+  }
+  function endImgDrag() {
+    if (!imgDrag) return;
+    const d = imgDrag;
+    imgDrag = null;
+    window.removeEventListener('pointermove', onImgDragMove);
+    window.removeEventListener('pointerup', endImgDrag);
+    window.removeEventListener('pointercancel', endImgDrag);
+    document.body.classList.remove('img-resizing');
+    const img = selectedImg;
+    if (!img || !img.isConnected) { deselectImage(); return; }
+    if (typeof window.__noteImgDragEnd === 'function') window.__noteImgDragEnd(d.moved);
+    if (d.moved) {
+      const rect = img.getBoundingClientRect();
+      const w = Math.max(IMG_MIN_W, Math.round(rect.width));
+      img.setAttribute('data-md-width', String(w));
+      img.style.width = w + 'px';
+      img.style.height = 'auto';
+      markDirty();
+      pushSnapshot();
+      toast('图片宽度已设为 ' + w + ' px');
+    }
+    syncImageTools();
+  }
+
+  (function initImageTools() {
+    const box = imgToolsEl();
+    if (!box) return;
+    box.addEventListener('pointerdown', function (e) {
+      const handle = e.target && e.target.closest ? e.target.closest('.it-handle') : null;
+      if (!handle || !selectedImg) return;
+      e.preventDefault(); e.stopPropagation();
+      const img = selectedImg;
+      const rect = img.getBoundingClientRect();
+      imgDrag = {
+        dir: handle.getAttribute('data-dir') || 'se',
+        pointerId: e.pointerId,
+        startX: e.clientX, startY: e.clientY,
+        startW: rect.width,
+        ratio: rect.height / Math.max(1, rect.width),
+        naturalW: img.naturalWidth || 0,
+        minW: IMG_MIN_W,
+        maxW: imgMaxWidth(),
+        lastW: Math.round(rect.width),
+        moved: false
+      };
+      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+      document.body.classList.add('img-resizing');
+      window.addEventListener('pointermove', onImgDragMove);
+      window.addEventListener('pointerup', endImgDrag);
+      window.addEventListener('pointercancel', endImgDrag);
+    });
+    if (imgResetBtn) {
+      imgResetBtn.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); resetSelectedImageSize(); });
+    }
+    // 双击手柄恢复原始大小；刚拖动完紧跟着的第二次点击不算双击，避免连续拖动被误重置
+    let lastDragEnd = 0, lastDragMoved = false;
+    box.addEventListener('dblclick', function (e) {
+      if (e.target && e.target.closest && e.target.closest('.it-handle')) {
+        if (lastDragMoved && Date.now() - lastDragEnd < 600) return;
+        e.preventDefault(); resetSelectedImageSize();
+      }
+    });
+    window.__noteImgDragEnd = function (moved) { lastDragEnd = Date.now(); lastDragMoved = !!moved; };
+    // 点击浮层以外区域取消选中（点另一张图片时交给 editor 的 click 切换选中）
+    document.addEventListener('mousedown', function (e) {
+      if (!selectedImg) return;
+      const t = e.target;
+      if (t && t.closest && (t.closest('#img-tools') || (t.tagName === 'IMG' && editor.contains(t)))) return;
+      deselectImage();
+    });
+    // 禁止原生拖拽图片（否则与选中/缩放手柄冲突）
+    editor.addEventListener('dragstart', function (e) {
+      if (e.target && e.target.tagName === 'IMG') e.preventDefault();
+    });
+    const wrap = document.getElementById('editor-wrap');
+    if (wrap) wrap.addEventListener('scroll', function () { if (selectedImg) syncImageTools(); }, { passive: true });
+    window.addEventListener('resize', function () { if (selectedImg) syncImageTools(); });
+  })();
 
   /* ---------- 文档空态与块结构整理 ---------- */
   // 编辑器空文档时必须以段落形式显示占位提示（见 index.html #editor.is-empty）
@@ -1560,6 +1854,18 @@
     if (e.target && e.target.tagName === 'INPUT') return;
     // 中文输入法组词过程中的按键不拦截（否则会打断组合输入）
     if (e.isComposing || e.keyCode === 229) return;
+    // 选中图片时的按键：Esc 取消选中；Delete / Backspace 删除图片
+    if (selectedImg && selectedImg.isConnected) {
+      if (e.key === 'Escape') { e.preventDefault(); deselectImage(); return; }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        const sel0 = window.getSelection();
+        if (!sel0 || !sel0.rangeCount || sel0.getRangeAt(0).collapsed) {
+          e.preventDefault();
+          removeSelectedImage();
+          return;
+        }
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) ensureEmptyParagraph();
     // 表格单元格内的按键由表格专用处理逻辑接管（见第七部分）
     if (cellOfSelection().cell) return;
@@ -1641,6 +1947,9 @@
   }
   // 代码块底部按钮：事件委托
   editor.addEventListener('click', function (e) {
+    // 点击图片：选中并显示缩放手柄；点其他位置取消选中
+    if (e.target && e.target.tagName === 'IMG') { selectImage(e.target); return; }
+    if (selectedImg) deselectImage();
     const btn = e.target && e.target.closest ? e.target.closest('button.code-add') : null;
     if (btn) {
       e.preventDefault();
@@ -1668,8 +1977,9 @@
     syncCodeHighlight(wrapEl);
     markDirty();
   });
-  // 点击语言输入框时阻止编辑器抢焦点
+  // 点击语言输入框时阻止编辑器抢焦点；点图片时不移动光标、不触发原生拖拽
   editor.addEventListener('mousedown', function (e) {
+    if (e.target && e.target.tagName === 'IMG') { e.preventDefault(); return; }
     if (e.target && e.target.tagName === 'INPUT' && e.target.classList.contains('code-lang')) {
       e.stopPropagation();
     }
@@ -2616,15 +2926,21 @@
    * ============================================================ */
   function buildStandaloneHtml() {
     const css = Array.from(document.querySelectorAll('style')).map(s => s.textContent).join('\n');
+    // 导出件不带编辑器浮层与选中态（图片的显示宽度在 img 的内联 style 里，随节点一起导出）
+    const bodyClone = document.body.cloneNode(true);
+    bodyClone.querySelectorAll('script').forEach(function (n) { n.remove(); });
+    bodyClone.querySelectorAll('#img-tools').forEach(function (n) { n.remove(); });
+    bodyClone.querySelectorAll('.img-selected').forEach(function (n) { n.classList.remove('img-selected'); });
     // 导出件固定用浅色「雪昼」主题排版（与编辑器当前明暗无关），只留居中的纸面正文
     return '<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><title>' +
       escapeHtml(currentFile || 'KMark 文档') + '</title><style>' + css +
       '\nbody{overflow:auto;display:block;height:auto;min-height:100vh}' +
-      '#toolbar,#sidebar,#sidebar-resizer,#findbar,#toast,#table-dialog,#table-menu,#info-dialog{display:none!important}' +
+      '#toolbar,#sidebar,#sidebar-resizer,#findbar,#toast,#table-dialog,#table-menu,#info-dialog,#img-tools{display:none!important}' +
+      '#editor img.img-selected{outline:none!important}' +
       '#main{display:block;min-height:100vh;background-attachment:fixed}' +
       '#editor-wrap{overflow:visible;padding:28px 20px 56px}' +
       '#editor{min-height:0;max-width:1100px;margin:0 auto;padding:44px 52px}</style></head><body>' +
-      document.body.innerHTML + '</body></html>';
+      bodyClone.innerHTML + '</body></html>';
   }
 
   /* ============================================================
@@ -2634,9 +2950,14 @@
     const ctrl = e.ctrlKey || e.metaKey;
     if (!ctrl) {
       if (e.key === 'Escape') {
+        if (selectedImg) { deselectImage(); return; }
         const idlg = document.getElementById('info-dialog');
         if (idlg && idlg.classList.contains('on')) { idlg.classList.remove('on'); editor.focus(); return; }
         findbar.classList.remove('on');
+      }
+      if (selectedImg && selectedImg.isConnected && (e.key === 'Delete' || e.key === 'Backspace')) {
+        const t = e.target;
+        if (!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'))) { e.preventDefault(); removeSelectedImage(); return; }
       }
       return;
     }
@@ -2704,6 +3025,7 @@
     document.getElementById('main').style.setProperty('--sidebar-w', v + 'px');
     const rz = document.getElementById('sidebar-resizer');
     if (rz) rz.setAttribute('aria-valuenow', String(v));
+    if (typeof syncImageTools === 'function' && selectedImg) syncImageTools();
     return v;
   }
   (function initSidebarResizer() {
@@ -2784,6 +3106,7 @@
     editor.focus();
   }
   function clearWholeDocument() {
+    deselectImage();
     editor.innerHTML = '<p><br></p>';
     placeCaretAtStart(editor.firstChild);
     updateEmptyState();
@@ -3072,7 +3395,7 @@
       '<div class="about-sub">所见即所得 Markdown 编辑器</div></div></div>' +
       '<div class="about-p">用 Rust + WebView2 打造的所见即所得 Markdown 编辑器：点哪改哪，看到的就是排版后的效果。</div>' +
       '<div class="about-meta">内核：Rust 1.99 · tao 0.31 · wry 0.46（WebView2）<br>' +
-      '功能：实时语法转换 · 代码块语法高亮 · GFM 表格 · 图片加载与插入 · 文件夹清单 · 导出 HTML / PDF<br>' +
+      '功能：实时语法转换 · 代码块语法高亮 · GFM 表格 · 图片加载 / 插入 / 拖动缩放 · 文件夹清单 · 导出 HTML / PDF<br>' +
       '在线更新：帮助 → 检查更新（下载并校验安装包后自动安装）<br>' +
       '数据目录：%APPDATA%\\KMark<br>' +
       '代码签名：自签名证书 CN=KMark（SHA256）</div>');
@@ -3314,7 +3637,9 @@
   function restoreSnapshot(snap) {
     restoring = true;
     if (pendingSnap) { clearTimeout(pendingSnap); pendingSnap = null; }
+    deselectImage();
     editor.innerHTML = snap.html;
+    applyImgWidths(editor);
     currentFile = snap.file || currentFile;
     ensureEmptyParagraph();
     updateEmptyState();
@@ -3753,6 +4078,63 @@
       check('插入图片: 图片后保留空段落落点', editor.children.length >= 2 &&
             editor.children[editor.children.length - 1].tagName === 'P' &&
             editor.querySelector('img[data-md-src="images/picked.png"]') !== null);
+      imgCache.clear();
+      imgWaiters.clear(); imgReqInfo.clear();
+
+      // 5c. 图片显示大小：HTML <img width> 解析与往返、拖动计算、选中浮层与手柄
+      const sizedHtml = markdownToHtml('<img src="images/a.png" alt="示意图" width="320">');
+      check('图片尺寸: 解析 HTML <img> 的 width', sizedHtml.indexOf('<img') !== -1 &&
+            sizedHtml.indexOf('data-md-src="images/a.png"') !== -1 && sizedHtml.indexOf('data-md-width="320"') !== -1);
+      editor.innerHTML = sizedHtml;
+      applyImgWidths(editor);
+      check('图片尺寸: 解析后应用显示宽度', editor.querySelector('img').style.width === '320px');
+      check('图片尺寸: 保存写回 HTML <img width>', getMarkdown() === '<img src="images/a.png" alt="示意图" width="320">', getMarkdown());
+      editor.innerHTML = markdownToHtml('![说明](images/b.png "标题")');
+      editor.querySelector('img').setAttribute('data-md-width', '256');
+      check('图片尺寸: 调整后的普通图片写成带 width 的 HTML',
+        getMarkdown() === '<img src="images/b.png" alt="说明" title="标题" width="256">', getMarkdown());
+      editor.innerHTML = markdownToHtml('<p><img src="images/c.png" alt="c" style="width:180px"></p>');
+      check('图片尺寸: 兼容 <p><img style=width></p> 写法', !!editor.querySelector('img') &&
+            editor.querySelector('img').getAttribute('data-md-width') === '180');
+      check('图片尺寸: 普通图片往返不带 width', markdownToHtml('![x](x.png)').indexOf('data-md-width') === -1);
+      check('图片尺寸: 行内代码里的 <img> 不被当作图片',
+        markdownToHtml('用 `<img src="x.png">` 标签').indexOf('<code>&lt;img src="x.png"&gt;</code>') !== -1);
+      // 拖动宽度计算：等比缩放、方向符号、夹取上下限
+      const dbase = { dir: 'se', startW: 200, ratio: 0.5, naturalW: 0, minW: 32, maxW: 600 };
+      check('图片拖动: 右下角右拖 100px 变宽 100px', computeImgResizeWidth(dbase, 100, 0) === 300);
+      check('图片拖动: 右下角下拖 100px 按比例变宽 50px', computeImgResizeWidth(dbase, 0, 100) === 250);
+      check('图片拖动: 左上角左拖 50px 变宽 50px', computeImgResizeWidth(Object.assign({}, dbase, { dir: 'nw' }), -50, 0) === 250);
+      check('图片拖动: 左边缘左拖 40px 变宽 40px', computeImgResizeWidth(Object.assign({}, dbase, { dir: 'w' }), -40, 0) === 240);
+      check('图片拖动: 下边缘下拖 60px 按比例变宽 30px', computeImgResizeWidth(Object.assign({}, dbase, { dir: 's' }), 0, 60) === 230);
+      check('图片拖动: 不低于最小宽度', computeImgResizeWidth(dbase, -500, 0) === 32);
+      check('图片拖动: 不超过纸面最大宽度', computeImgResizeWidth(dbase, 5000, 0) === 600);
+      check('图片拖动: 接近原始宽度时吸附 100%', computeImgResizeWidth(Object.assign({}, dbase, { naturalW: 300 }), 97, 0) === 300);
+      // 选中图片 → 浮层出现；拖动手柄 → 宽度写入 data-md-width 并写回 HTML
+      const tinyGif = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+      editor.innerHTML = '<p><img alt="a" src="' + tinyGif + '" data-md-src="a.png" data-md-alt="a" data-img-state="ok" draggable="false"></p>';
+      const timg = editor.querySelector('img');
+      selectImage(timg);
+      const itools = document.getElementById('img-tools');
+      check('图片选中: 浮层显示且带 8 个手柄', timg.classList.contains('img-selected') && itools.classList.contains('on') &&
+            itools.querySelectorAll('.it-handle').length === 8);
+      const seHandle = itools.querySelector('.it-handle[data-dir="se"]');
+      const beforeW = timg.getBoundingClientRect().width;
+      seHandle.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 7, clientX: 100, clientY: 100 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 7, clientX: 160, clientY: 100 }));
+      const duringW = timg.getBoundingClientRect().width;
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 7, clientX: 160, clientY: 100 }));
+      check('图片拖动: 手柄右拖 60px 显示宽度增加 60px', Math.abs((duringW - beforeW) - 60) <= 1.5, beforeW + ' -> ' + duringW);
+      check('图片拖动: 松手后写入 data-md-width 并写回 HTML', /^\d+$/.test(timg.getAttribute('data-md-width') || '') &&
+            getMarkdown() === '<img src="a.png" alt="a" width="' + timg.getAttribute('data-md-width') + '">', getMarkdown());
+      const expHtml = buildStandaloneHtml();
+      check('图片导出: 导出 HTML 不含选中浮层且保留显示宽度',
+        expHtml.indexOf('id="img-tools"') === -1 && expHtml.indexOf('class="img-selected"') === -1 &&
+        /<img[^>]*style="width:\s*\d+px/.test(expHtml));
+      resetSelectedImageSize();
+      check('图片重置: 清除宽度并恢复 Markdown 图片语法', !timg.getAttribute('data-md-width') && !timg.style.width &&
+            getMarkdown() === '![a](a.png)', getMarkdown());
+      deselectImage();
+      check('图片取消选中: 浮层隐藏', !itools.classList.contains('on') && !timg.classList.contains('img-selected'));
       imgCache.clear();
       imgWaiters.clear(); imgReqInfo.clear();
 

@@ -1,4 +1,4 @@
-﻿KMark 1.2.0 — 所见即所得 Markdown 编辑器
+﻿KMark 1.3.0 — 所见即所得 Markdown 编辑器
 ==========================================
 
 【这是什么程序】
@@ -6,13 +6,13 @@
 编辑：点哪改哪，看到的始终是渲染后的效果，不出现
 ```、##、** 这类源码符号。
 
-  单文件 exe，约 1.2 MB，免安装，双击即用；支持命令行/关联打开文件与在线更新。
+  单文件 exe，约 1.3 MB，免安装，双击即用；支持命令行/关联打开文件与在线更新。
 
 【为什么是 WebView2】
 本版从 egui 原生界面改为 WebView2 内核（Windows 10/11 系统自带的
 Edge 运行时，无需单独安装）。编辑器是 contenteditable 富文本区，
 支持真正的全文连续编辑——光标可以自由跨段落，框选可以跨样式删除。
-不再打包 Chromium，程序体积仍然很小（约 1.2 MB）。
+不再打包 Chromium，程序体积仍然很小（约 1.3 MB）。
 
 【如何运行】
 1. 解压后双击 KMark.exe 即可，无需安装、无需配置。
@@ -25,7 +25,7 @@ Edge 运行时，无需单独安装）。编辑器是 contenteditable 富文本�
    和设置复制到新目录，原有内容不丢。
 
 【安装程序（Setup）】
-KMark-1.2.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：
+KMark-1.3.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：
 1. 在「文件资源管理器」里双击运行，会先弹一次管理员确认（UAC），点「是」后进入向导。
    （安装包启动时即以管理员身份解包，避免在临时目录受限的电脑上出现「无法创建
    目录 …\Temp\is-*.tmp，错误 5: 拒绝访问」。）
@@ -42,7 +42,7 @@ KMark-1.2.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
    卸载默认保留 %APPDATA%\KMark 里的草稿与设置，交互式卸载会询问是否一并删除；
    安装目录里的 THIRD-PARTY-NOTICES.txt 为随程序分发的第三方组件许可声明。
 7. 静默安装（批量部署，请在管理员命令行中运行）：
-   KMark-1.2.0-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="安装目录"]
+   KMark-1.3.0-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="安装目录"]
    静默卸载："C:\Program Files\KMark\Uninstall.exe" /VERYSILENT /SUPPRESSMSGBOXES
 8. 如果安装程序仍报临时目录相关错误（例如「安装程序无法创建目录 …\Temp\is-*.tmp」），
    可以直接使用绿色版：把 KMark.exe 复制到任意文件夹双击即可运行，功能与安装版完全相同。
@@ -185,6 +185,18 @@ KMark-1.2.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
     目录内时写成相对路径（特殊字符自动转义为 %XX），否则写绝对路径，
     并在图片后留一个空段落方便继续输入
   - 支持内联 data URL 图片；导出 HTML / PDF 时图片随文档一并输出
+· 拖动调整图片显示大小：
+  - 点击编辑区里的图片选中它，图片四周出现 8 个缩放手柄（四角 + 四边），
+    上方显示当前显示尺寸与相对原图的百分比（如 562 × 282 px · 78%）
+  - 按住任意手柄拖动即可缩放：始终保持原始宽高比不变形；右下角/右边缘向右拖放大，
+    左上角/左边缘向左拖放大，拖动时接近原始宽度会自动吸附回 100%
+  - 最小宽度 32px，最大不超过纸面内容区宽度（不会撑出纸张）
+  - 尺寸条上的「重置」按钮（或双击手柄）恢复图片原始大小
+  - 选中图片后按 Esc 取消选中，按 Delete / Backspace 删除图片；点击其他位置也会取消选中
+  - 调整过大小的图片保存时写成标准 HTML 标签（如 <img src="images/a.png" alt="说明" width="562">），
+    再次打开会按该宽度显示；未调整过的图片仍保持 ![说明](地址) 的 Markdown 写法
+  - 也兼容文档里已有的 <img src="..." width="400"> 或 <img style="width:400px"> 写法
+  - 导出 HTML / PDF 时按调整后的尺寸输出，不带选中框与手柄
 · 文件操作：新建、打开、保存、另存为（原生文件对话框）
 · 打开文件夹：点菜单「文件 → 打开文件夹…」选择目录，侧栏自动切到「文件」页，
   递归列出该目录下所有 .md / .markdown（跳过 .git 等隐藏目录），
