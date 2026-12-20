@@ -790,11 +790,11 @@ fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bo
             }
             reply(wv, "load", json!({ "markdown": md, "file": file }));
             set_title(wv, &st.borrow());
-            // 恢复上次打开的文件夹清单
+            // 恢复上次打开的文件夹清单（restore=true：前端只填充清单，不把侧栏从「大纲」切到「文件」）
             if let Some(dir) = load_folder() {
                 let files = scan_md_files(&dir);
                 st.borrow_mut().folder = Some(dir.clone());
-                reply(wv, "folderFiles", json!({ "dir": dir.to_string_lossy(), "files": files }));
+                reply(wv, "folderFiles", json!({ "dir": dir.to_string_lossy(), "files": files, "restore": true }));
             }
             if selftest {
                 reply(wv, "runSelfTest", json!({}));
