@@ -77,8 +77,9 @@ TaskDesktop=创建桌面快捷方式(&D)
 TaskStartMenu=创建开始菜单快捷方式(&S)
 TaskCert=同时安装 KMark 自签名证书（推荐，减少 SmartScreen 提示）(&C)
 LaunchText=立即运行 KMark
-MsgKMarkRunning=KMark 正在运行。%n%n请先保存并关闭正在运行的 KMark 窗口，然后点击「重试」继续。
-MsgUninstallRunning=KMark 正在运行。%n%n请先保存并关闭正在运行的 KMark，然后点击「重试」继续卸载。
+MsgKMarkRunning=检测到 KMark 正在运行。安装前需要先关闭它（未保存的修改会自动保存在草稿里）。%n%n是否现在关闭 KMark 并继续安装？
+MsgUninstallRunning=检测到 KMark 正在运行。卸载前需要先关闭它（未保存的修改会自动保存在草稿里）。%n%n是否现在关闭 KMark 并继续卸载？
+MsgKMarkCloseFail=无法关闭正在运行的 KMark。%n%n请手动关闭 KMark 窗口后，再重新运行本程序。
 MsgCertSkipped=KMark 自签名证书没有导入成功（可能被安全软件拦截）。%n%n程序已正常安装，不影响使用；如需减少 SmartScreen 提示，可稍后到安装目录右键「安装证书.bat」，以管理员身份运行。
 MsgCertDone=KMark 自签名证书已导入本机受信任的根证书颁发机构与受信任的发布者。
 MsgWebView2Fail=WebView2 运行时未能自动安装（退出码 %1）。%n%nKMark 程序本身已经装好，但可能无法打开窗口。请到微软官网搜索「WebView2 Runtime」手动下载安装，然后重新打开 KMark。
@@ -132,6 +133,7 @@ Type: filesandordirs; Name: "{app}"
 const
   WebView2Guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
 
+{ 是否有 KMark 正在运行（含从其他目录打开的绿色版，按进程名判断，纯 cmd 实现不依赖 PowerShell） }
 function IsKMarkRunning(): Boolean;
 var
   ResultCode: Integer;
@@ -142,13 +144,20 @@ begin
   Result := (ResultCode = 0);
 end;
 
+{ 关闭正在运行的 KMark：先发关闭消息让它正常收尾，1 秒后仍未退出再强制结束（草稿已自动保存） }
 procedure KillKMark();
 var
   ResultCode: Integer;
 begin
-  Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM KMark.exe >nul 2>&1',
+  Exec(ExpandConstant('{cmd}'), '/C taskkill /IM KMark.exe >nul 2>&1',
        '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(800);
+  Sleep(1000);
+  if IsKMarkRunning() then
+  begin
+    Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM KMark.exe >nul 2>&1',
+         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(800);
+  end;
 end;
 
 function QueryPv(const Root: Integer; const SubKey: String): Boolean;
@@ -187,7 +196,17 @@ begin
         Exit;
       end;
     end
-    else if MsgBox(ExpandConstant('{cm:MsgKMarkRunning}'), mbError, MB_RETRYCANCEL) <> IDRETRY then
+    else if MsgBox(ExpandConstant('{cm:MsgKMarkRunning}'), mbConfirmation, MB_YESNO) = IDYES then
+    begin
+      KillKMark();
+      if IsKMarkRunning() then
+      begin
+        MsgBox(ExpandConstant('{cm:MsgKMarkCloseFail}'), mbError, MB_OK);
+        Result := False;
+        Exit;
+      end;
+    end
+    else
     begin
       Result := False;
       Exit;
@@ -209,7 +228,17 @@ begin
         Exit;
       end;
     end
-    else if MsgBox(ExpandConstant('{cm:MsgUninstallRunning}'), mbError, MB_RETRYCANCEL) <> IDRETRY then
+    else if MsgBox(ExpandConstant('{cm:MsgUninstallRunning}'), mbConfirmation, MB_YESNO) = IDYES then
+    begin
+      KillKMark();
+      if IsKMarkRunning() then
+      begin
+        MsgBox(ExpandConstant('{cm:MsgKMarkCloseFail}'), mbError, MB_OK);
+        Result := False;
+        Exit;
+      end;
+    end
+    else
     begin
       Result := False;
       Exit;
