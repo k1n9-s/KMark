@@ -1,0 +1,25 @@
+[package]
+name = "kmark-wv"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "kmark"
+path = "src/main.rs"
+
+[dependencies]
+wry = "0.46"
+tao = "0.31"
+rfd = "0.15"
+serde_json = "1"
+webview2-com = "0.33"
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security"] }
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
+panic = "abort"
+
+[build-dependencies]
+embed-resource = "3.0.12"

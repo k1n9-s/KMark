@@ -1,0 +1,15 @@
+# 构建产物与本地依赖
+/target/
+/installer/deps/
+/installer/out/
+/installer/stage/
+
+# 日志与调试符号
+*.log
+*.pdb
+
+# 系统与编辑器
+Thumbs.db
+.DS_Store
+.idea/
+.vscode/
