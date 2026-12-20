@@ -27,6 +27,23 @@
     document.head.appendChild(st);
   })();
 
+  // 点击纸面（#editor）外的画布留白：把光标落到文末，避免“点了没反应”
+  (function initCanvasFocus() {
+    const wrap = document.getElementById('editor-wrap');
+    if (!wrap) return;
+    wrap.addEventListener('mousedown', function (e) {
+      if (e.target !== wrap) return;
+      e.preventDefault();
+      editor.focus();
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    });
+  })();
+
   // 读取代码区文本：兼容浏览器把回车实现为 <br> 或 <div> 的情况
   function codeTextOf(codeEl) {
     if (!codeEl) return '';
@@ -671,7 +688,7 @@
     const hl = highlightCode(code, lang || '');
     return '<div class="code-block" data-lang="' + l + '">' +
       '<div class="code-head" contenteditable="false">' +
-        '<span class="code-tag">```</span>' +
+        '<span class="code-tag">&lt;/&gt;</span>' +
         '<input class="code-lang" list="code-langs" spellcheck="false" placeholder="语言（如 rust）" value="' + l + '">' +
       '</div>' +
       '<pre><code class="code-input" contenteditable="true">' + body + '</code><code class="code-hl" contenteditable="false" aria-hidden="true">' + hl + '</code></pre>' +
@@ -2202,7 +2219,10 @@
         item.style.paddingLeft = (8 + depth * 12) + 'px';
         const idx = (f.rel || '').lastIndexOf('/');
         const sub = idx > 0 ? (f.rel || '').slice(0, idx) : '';
-        item.innerHTML = '<span class="folder-file-icon">📄</span><span class="folder-file-name">' + escapeText(f.name || f.rel) + '</span>';
+        item.innerHTML = '<span class="folder-file-icon"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+          '<path d="M9 1.8H4.4A1.4 1.4 0 0 0 3 3.2v9.6a1.4 1.4 0 0 0 1.4 1.4h7.2a1.4 1.4 0 0 0 1.4-1.4V5.6z"/>' +
+          '<path d="M9 1.8v3.8h4"/><path d="M5.4 9.2h5.2M5.4 11.4h3.4"/></svg></span>' +
+          '<span class="folder-file-name">' + escapeText(f.name || f.rel) + '</span>';
         item.onclick = function () { openFolderFile(f); };
         container.appendChild(item);
       });
@@ -2328,10 +2348,14 @@
    * ============================================================ */
   function buildStandaloneHtml() {
     const css = Array.from(document.querySelectorAll('style')).map(s => s.textContent).join('\n');
-    return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>' +
+    // 导出件固定用浅色「雪昼」主题排版（与编辑器当前明暗无关），只留居中的纸面正文
+    return '<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><title>' +
       escapeHtml(currentFile || 'KMark 文档') + '</title><style>' + css +
-      '\nbody{overflow:auto;display:block}#toolbar,#sidebar,#findbar,#toast{display:none!important}' +
-      '#editor-wrap{overflow:visible}#editor{padding:40px}</style></head><body>' +
+      '\nbody{overflow:auto;display:block;height:auto;min-height:100vh}' +
+      '#toolbar,#sidebar,#sidebar-resizer,#findbar,#toast,#table-dialog,#table-menu,#info-dialog{display:none!important}' +
+      '#main{display:block;min-height:100vh;background-attachment:fixed}' +
+      '#editor-wrap{overflow:visible;padding:28px 20px 56px}' +
+      '#editor{min-height:0;padding:44px 56px}</style></head><body>' +
       document.body.innerHTML + '</body></html>';
   }
 
@@ -2774,7 +2798,7 @@
   function showAbout() {
     showInfoDialog('关于 KMark',
       '<div class="about-head"><span class="about-logo" aria-hidden="true">' + LOGO_SVG + '</span>' +
-      '<div><div class="about-name">KMark 2.0</div>' +
+      '<div><div class="about-name">KMark 1.0.0</div>' +
       '<div class="about-sub">所见即所得 Markdown 编辑器</div></div></div>' +
       '<div class="about-p">用 Rust + WebView2 打造的所见即所得 Markdown 编辑器：点哪改哪，看到的就是排版后的效果。</div>' +
       '<div class="about-meta">内核：Rust 1.99 · tao 0.31 · wry 0.46（WebView2）<br>' +
