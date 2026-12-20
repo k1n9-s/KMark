@@ -2323,8 +2323,6 @@
   function setFolderFiles(data) {
     folderFiles = Array.isArray(data && data.files) ? data.files : [];
     const dir = (data && data.dir) || '';
-    // restore=true 表示启动时恢复上次的文件夹清单：只更新清单数据，侧栏保持「大纲」页
-    const restore = !!(data && data.restore);
     lastFolderDir = dir;
     folderView.classList.add('has-folder');
     document.getElementById('sidebar').classList.remove('hidden');
@@ -2337,12 +2335,8 @@
     folderFilterEl.value = '';
     renderFolderTree();
     tabFolderCount.textContent = folderFiles.length ? String(folderFiles.length) : '';
-    // 启动恢复清单时停留在大纲页；只有用户主动「打开文件夹」才切到「文件」页
-    if (restore) {
-      applySidebarTab(tabFolder.classList.contains('active') ? 'folder' : 'outline');
-    } else {
-      applySidebarTab('folder');
-    }
+    // 清单只在用户主动「打开文件夹」后填充，此时把侧栏切到「文件」页
+    applySidebarTab('folder');
   }
 
   folderFilterEl.addEventListener('input', function () {
@@ -3654,24 +3648,22 @@
       check('文件夹清单: 筛选时自动展开命中目录', !!otherFiltered && otherFiltered.getAttribute('aria-expanded') === 'true' &&
             document.querySelectorAll('#folder-list .folder-file').length === 1);
       filterEl.value = ''; filterEl.dispatchEvent(new Event('input', { bubbles: true }));
-      // 启动恢复上次文件夹（restore）时停留在「大纲」页，不自动切到「文件」
+      // 主动打开文件夹时侧栏切到「文件」页；点击标签可在两页之间切换
       tabOutline.click();
-      setFolderFiles({ dir: 'C:\\demo', files: demoFiles, restore: true });
-      check('文件夹清单: 启动恢复时侧栏保持在大纲页',
-        document.getElementById('tab-outline').classList.contains('active') &&
-        !document.getElementById('tab-folder').classList.contains('active') &&
-        document.getElementById('sidebar-title').textContent === '大纲' &&
-        document.getElementById('outline-list').style.display === '' &&
-        !document.getElementById('folder-view').classList.contains('on'));
-      check('文件夹清单: 启动恢复后清单数据仍然就绪',
-        document.querySelectorAll('#folder-list .folder-file').length === 4);
-      tabFolder.click();
-      check('文件夹清单: 点击文件标签切回文件页',
+      setFolderFiles({ dir: 'C:\\demo', files: demoFiles });
+      check('文件夹清单: 打开文件夹后侧栏切到文件页',
         document.getElementById('tab-folder').classList.contains('active') &&
         !document.getElementById('tab-outline').classList.contains('active') &&
         document.getElementById('sidebar-title').textContent === '文件清单' &&
         document.getElementById('folder-view').classList.contains('on') &&
         document.getElementById('outline-list').style.display === 'none');
+      tabOutline.click();
+      check('文件夹清单: 点击大纲标签切回大纲页',
+        document.getElementById('tab-outline').classList.contains('active') &&
+        document.getElementById('sidebar-title').textContent === '大纲' &&
+        document.getElementById('outline-list').style.display === '' &&
+        !document.getElementById('folder-view').classList.contains('on'));
+      tabFolder.click();
       setFolderFiles({ dir: 'C:\\demo', files: [
         { rel: 'a.md', path: 'C:\\demo\\a.md' },
         { rel: 'sub/b.md', path: 'C:\\demo\\sub\\b.md' }

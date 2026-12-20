@@ -158,18 +158,6 @@ fn write_setting_at(path: &std::path::Path, key: &str, value: Value) {
 
 fn save_setting(key: &str, value: Value) { write_setting_at(&settings_path(), key, value); }
 
-fn load_folder() -> Option<PathBuf> {
-    let m = read_settings_at(&settings_path());
-    let p = m.get("folder")?.as_str()?.to_string();
-    if p.is_empty() { return None; }
-    let pb = PathBuf::from(&p);
-    if pb.is_dir() { Some(pb) } else { None }
-}
-
-fn save_folder(dir: &std::path::Path) {
-    save_setting("folder", json!(dir.to_string_lossy()));
-}
-
 /// 上次拖出来的侧栏宽度（文件清单/大纲与编辑区之间的分割位置），非法值忽略
 fn load_sidebar_width() -> Option<f64> {
     let n = read_settings_at(&settings_path()).get("sidebarWidth")?.as_f64()?;
@@ -790,12 +778,6 @@ fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bo
             }
             reply(wv, "load", json!({ "markdown": md, "file": file }));
             set_title(wv, &st.borrow());
-            // 恢复上次打开的文件夹清单（restore=true：前端只填充清单，不把侧栏从「大纲」切到「文件」）
-            if let Some(dir) = load_folder() {
-                let files = scan_md_files(&dir);
-                st.borrow_mut().folder = Some(dir.clone());
-                reply(wv, "folderFiles", json!({ "dir": dir.to_string_lossy(), "files": files, "restore": true }));
-            }
             if selftest {
                 reply(wv, "runSelfTest", json!({}));
             } else if std::env::var("KMARK_NO_UPDATE_CHECK").is_err() {
@@ -810,7 +792,6 @@ fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bo
             if let Some(dir) = dlg.pick_folder() {
                 let files = scan_md_files(&dir);
                 st.borrow_mut().folder = Some(dir.clone());
-                save_folder(&dir);
                 reply(wv, "folderFiles", json!({ "dir": dir.to_string_lossy(), "files": files }));
                 reply(wv, "toast", json!(format!("已列出 {} 个 Markdown 文件", files.len())));
             }
