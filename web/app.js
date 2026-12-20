@@ -2426,7 +2426,7 @@
       '#toolbar,#sidebar,#sidebar-resizer,#findbar,#toast,#table-dialog,#table-menu,#info-dialog{display:none!important}' +
       '#main{display:block;min-height:100vh;background-attachment:fixed}' +
       '#editor-wrap{overflow:visible;padding:28px 20px 56px}' +
-      '#editor{min-height:0;padding:44px 56px}</style></head><body>' +
+      '#editor{min-height:0;max-width:1100px;margin:0 auto;padding:44px 52px}</style></head><body>' +
       document.body.innerHTML + '</body></html>';
   }
 

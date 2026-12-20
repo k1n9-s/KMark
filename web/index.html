@@ -357,17 +357,17 @@ body.col-resizing *{cursor:col-resize!important}
 .outline-item.lv4,.outline-item.lv5,.outline-item.lv6{padding-left:44px; color:var(--faint); font-size:12px}
 
 /* ============ 编辑区：悬浮纸面 ============ */
-#editor-wrap{flex:1; overflow-y:auto; min-width:0; position:relative; padding:22px 34px 44px}
+#editor-wrap{flex:1; overflow-y:auto; min-width:0; position:relative; padding:16px 12px 36px}
 #editor{
-  max-width:840px; margin:0 auto; padding:46px 58px 120px; min-height:100%;
+  max-width:none; margin:0; padding:40px 44px 108px; min-height:100%;
   background:var(--paper); border:1px solid var(--border-strong); border-radius:18px;
   box-shadow:var(--paper-shadow);
   outline:none; caret-color:var(--accent); line-height:1.85; font-size:16px; letter-spacing:.012em;
   overflow-wrap:break-word;
 }
 @media (max-width:900px){
-  #editor-wrap{padding:14px 16px 28px}
-  #editor{padding:30px 26px 80px; border-radius:14px}
+  #editor-wrap{padding:10px 8px 24px}
+  #editor{padding:28px 20px 76px; border-radius:14px}
 }
 /* 空文档占位提示 */
 #editor.is-empty > p{position:relative}
