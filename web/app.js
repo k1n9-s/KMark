@@ -18,7 +18,7 @@
   let dirty = false;
   let toastTimer = null;
   let currentFile = '';
-  let appVersion = '1.1.0';
+  let appVersion = '1.2.0';
   let isComposing = false;
 
   // 代码区把空白也按原样渲染（pre 默认会丢行尾空格；pre-wrap 可自动折行）
@@ -172,6 +172,12 @@
         toast('已保存');
         if (typeof highlightCurrentFile === 'function') highlightCurrentFile();
         if (typeof syncDocStatus === 'function') syncDocStatus();
+        break;
+      case 'imageData':
+        handleImageData(msg.data || {});
+        break;
+      case 'pickedImage':
+        handlePickedImage(msg.data || {});
         break;
       case 'toast':
         toast(msg.data || '');
@@ -732,6 +738,15 @@
     range.collapse(true);
     sel.removeAllRanges(); sel.addRange(range);
   }
+  // 图片地址解析：![alt](src "title") / ![alt](<带空格路径>) / ![alt](a b.png)
+  // 入参是已做 HTML 转义的文本；返回同样经过转义的 { src, title }
+  function splitImgTarget(raw) {
+    let t = String(raw || '').trim();
+    if (t.startsWith('&lt;') && t.endsWith('&gt;')) return { src: t.slice(4, -4).trim(), title: '' };
+    const m = t.match(/^(.*?)\s+(?:"([^"]*)"|'([^']*)')$/);
+    if (m) return { src: m[1].trim(), title: (m[2] !== undefined ? m[2] : m[3]) || '' };
+    return { src: t, title: '' };
+  }
   // 行内解析：粗体/斜体/删除线/行内代码/链接/图片
   function inline(s) {
     let out = escapeHtml(s);
@@ -740,7 +755,15 @@
     out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     out = out.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
     out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-    out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img alt="$1" src="$2">');
+    out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function (_, alt, target) {
+      const parsed = splitImgTarget(target);
+      const a = alt.replace(/"/g, '&quot;');
+      const src = parsed.src.replace(/"/g, '&quot;');
+      const title = parsed.title.replace(/"/g, '&quot;');
+      // data-md-* 保存原始写法：显示时 src 换成本地可读的 data URL，保存时仍写回原路径/标题
+      return '<img alt="' + a + '" src="' + src + '" data-md-src="' + src + '" data-md-alt="' + a + '"' +
+        (title ? ' data-md-title="' + title + '"' : '') + '>';
+    });
     out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
     return out;
   }
@@ -864,6 +887,13 @@
   /* ============================================================
    * 第二部分：HTML -> Markdown 转换
    * ============================================================ */
+  // 图片节点（含加载失败占位）还原为 Markdown：始终使用 data-md-* 里保存的原始写法
+  function imgMdOf(node) {
+    const alt = node.getAttribute('data-md-alt') || node.getAttribute('alt') || '';
+    const src = node.getAttribute('data-md-src') || node.getAttribute('src') || '';
+    const title = node.getAttribute('data-md-title') || '';
+    return '![' + alt + '](' + src + (title ? ' "' + title.replace(/"/g, '\\"') + '"' : '') + ')';
+  }
   function htmlInline(el) {
     let s = '';
     for (const node of el.childNodes) {
@@ -878,7 +908,11 @@
           case 'del': case 's': s += '~~' + inner + '~~'; break;
           case 'code': s += '`' + inner + '`'; break;
           case 'a': s += '[' + inner + '](' + (node.getAttribute('href') || '') + ')'; break;
-          case 'img': s += '![' + (node.getAttribute('alt') || '') + '](' + (node.getAttribute('src') || '') + ')'; break;
+          case 'img': s += imgMdOf(node); break;
+          case 'span':
+            if (node.classList && node.classList.contains('img-fallback')) s += imgMdOf(node);
+            else s += inner;
+            break;
           case 'br': s += '\n'; break;
           default: s += inner;
         }
@@ -977,6 +1011,7 @@
     currentFile = file || '';
     editor.innerHTML = markdownToHtml(md || '');
     ensureEmptyParagraph();
+    hydrateImages(editor);
     updateEmptyState();
     buildOutline();
     clearDirty();
@@ -984,6 +1019,168 @@
     if (typeof revealActiveFile === 'function') revealActiveFile();
     if (typeof syncDocStatus === 'function') syncDocStatus();
     if (typeof resetUndo === 'function') resetUndo();
+  }
+
+  /* ---------- 图片加载 ----------
+   * 页面运行在 about:blank 源下，相对路径 / file:// 无法直接加载：
+   * 本地图片交给宿主读成 data URL；远程图片先由 WebView 直连，失败再由宿主 curl 兜底。
+   * 展示用 data URL 只放在 src 上，Markdown 原始地址始终保存在 data-md-src。
+   */
+  const imgCache = new Map();      // key(file + src) -> 宿主返回结果
+  const imgWaiters = new Map();    // reqId -> [{ img, src }]
+  const imgReqInfo = new Map();    // reqId -> cache key
+  let imgReqSeq = 1;
+
+  function imgKey(file, src) { return String(file || '') + '\u0000' + String(src || ''); }
+  function isRemoteImgSrc(src) { return /^https?:/i.test(src); }
+
+  function makeImgFallback(alt, src, error, title) {
+    const el = document.createElement('span');
+    el.className = 'img-fallback';
+    el.setAttribute('contenteditable', 'false');
+    el.setAttribute('data-md-src', src || '');
+    el.setAttribute('data-md-alt', alt || '');
+    if (title) el.setAttribute('data-md-title', title);
+    el.title = '图片无法加载：' + (src || '') + (error ? '\n' + error : '');
+    const ic = document.createElement('span'); ic.className = 'img-fallback-ic'; ic.textContent = '⚠';
+    const main = document.createElement('span'); main.className = 'img-fallback-main';
+    const t = document.createElement('span'); t.className = 'img-fallback-title'; t.textContent = '图片无法加载';
+    const pth = document.createElement('span'); pth.className = 'img-fallback-src';
+    pth.textContent = (src || '') + (error ? ' · ' + error : '');
+    main.appendChild(t); main.appendChild(pth);
+    el.appendChild(ic); el.appendChild(main);
+    return el;
+  }
+
+  function applyImageToDom(img, info) {
+    if (!img || !img.isConnected) return;
+    const alt = img.getAttribute('data-md-alt') || img.getAttribute('alt') || '';
+    if (info && info.ok && info.dataUrl) {
+      img.setAttribute('data-img-state', 'ok');
+      img.removeAttribute('data-img-error');
+      img.alt = alt;
+      img.src = info.dataUrl;
+      img.title = img.getAttribute('data-md-src') || '';
+      return;
+    }
+    const err = (info && info.error) || '加载失败';
+    const src = img.getAttribute('data-md-src') || img.getAttribute('src') || '';
+    const title = img.getAttribute('data-md-title') || '';
+    const fb = makeImgFallback(alt, src, err, title);
+    if (img.parentNode) img.parentNode.replaceChild(fb, img);
+  }
+
+  function requestImage(img, src, file, kind) {
+    const key = imgKey(file, src);
+    const cached = imgCache.get(key);
+    if (cached) { applyImageToDom(img, cached); return; }
+    const reqId = imgReqSeq++;
+    imgReqInfo.set(reqId, key);
+    imgWaiters.set(reqId, [{ img: img, src: src }]);
+    img.setAttribute('data-img-req', String(reqId));
+    if (kind === 'remote') bridge('fetchImage', { id: reqId, src: src });
+    else bridge('readImage', { id: reqId, src: src, file: file || '' });
+  }
+
+  function handleImageData(data) {
+    const id = Number(data.id) || 0;
+    const key = imgReqInfo.get(id);
+    imgReqInfo.delete(id);
+    const waiters = imgWaiters.get(id) || [];
+    imgWaiters.delete(id);
+    if (key) imgCache.set(key, data);
+    waiters.forEach(function (w) {
+      if (w.img && w.img.isConnected && w.img.getAttribute('data-md-src') === w.src) applyImageToDom(w.img, data);
+    });
+  }
+
+  function hydrateImages(root) {
+    if (!root || !root.querySelectorAll) return;
+    const file = currentFile || '';
+    root.querySelectorAll('img').forEach(function (img) {
+      if (img.getAttribute('data-img-hydrated') === '1' || img.getAttribute('data-img-state') === 'ok') return;
+      const mdSrc = img.getAttribute('data-md-src') || img.getAttribute('src') || '';
+      const alt = img.getAttribute('data-md-alt') || img.getAttribute('alt') || '';
+      img.setAttribute('data-img-hydrated', '1');
+      img.setAttribute('data-md-src', mdSrc);
+      img.setAttribute('data-md-alt', alt);
+      img.setAttribute('data-img-state', 'loading');
+      img.alt = alt ? alt + '（加载中…）' : '图片加载中…';
+      img.removeAttribute('src');
+      if (!mdSrc) { applyImageToDom(img, { ok: false, error: '图片地址为空' }); return; }
+      if (/^data:/i.test(mdSrc)) {
+        img.src = mdSrc; img.alt = alt;
+        img.setAttribute('data-img-state', 'ok');
+        return;
+      }
+      if (isRemoteImgSrc(mdSrc)) {
+        img.referrerPolicy = 'no-referrer';
+        img.onload = function () {
+          img.onload = null; img.onerror = null;
+          img.alt = alt;
+          img.setAttribute('data-img-state', 'ok');
+        };
+        img.onerror = function () {
+          img.onerror = null;
+          if (img.getAttribute('data-img-remote-tried') === '1') {
+            applyImageToDom(img, { ok: false, error: '网络图片加载失败' });
+            return;
+          }
+          img.setAttribute('data-img-remote-tried', '1');
+          img.removeAttribute('src');
+          requestImage(img, mdSrc, file, 'remote');
+        };
+        img.src = mdSrc;
+        return;
+      }
+      requestImage(img, mdSrc, file, 'local');
+    });
+  }
+
+  // 通过「格式 → 图片…」或 Ctrl+Shift+I 选择图片文件插入
+  function insertImageCmd() { bridge('pickImage', { file: currentFile || '' }); }
+
+  function handlePickedImage(data) {
+    if (!data || !data.ok || !data.src) {
+      if (data && data.error) toast(data.error);
+      return;
+    }
+    const alt = data.alt || '';
+    const img = document.createElement('img');
+    img.setAttribute('alt', alt);
+    img.setAttribute('data-md-alt', alt);
+    img.setAttribute('data-md-src', data.src);
+    img.setAttribute('data-img-hydrated', '1');
+    img.referrerPolicy = 'no-referrer';
+    if (data.dataUrl) {
+      img.src = data.dataUrl;
+      img.setAttribute('data-img-state', 'ok');
+      img.title = data.src;
+    } else {
+      img.setAttribute('data-img-state', 'loading');
+      img.alt = alt ? alt + '（加载中…）' : '图片加载中…';
+      requestImage(img, data.src, currentFile || '', 'local');
+    }
+    const top = currentTopBlock();
+    const p = document.createElement('p');
+    p.appendChild(img);
+    const placeholderOnly = top && top.parentElement === editor && top.tagName === 'P' &&
+      editor.children.length === 1 && !contentHasAnything(top);
+    if (placeholderOnly) editor.replaceChild(p, top);
+    else if (top && top.parentElement === editor) editor.insertBefore(p, top.nextSibling);
+    else editor.appendChild(p);
+    // 图片之后留一个空段落方便继续输入（空段落不会写进 Markdown）
+    let after = p.nextSibling;
+    if (!after) {
+      after = document.createElement('p'); after.innerHTML = '<br>';
+      editor.appendChild(after);
+    }
+    placeCaretAtStart(after);
+    updateEmptyState();
+    buildOutline();
+    refreshMenus();
+    markDirty();
+    toast('已插入图片：' + (data.name || data.src));
   }
 
   /* ---------- 文档空态与块结构整理 ---------- */
@@ -1000,7 +1197,7 @@
   }
   function updateEmptyState() {
     const txt = editorPlainText().replace(/\u200b/g, '');
-    const hasMedia = !!editor.querySelector('img,hr,table,pre,.code-block,svg');
+    const hasMedia = !!editor.querySelector('img,.img-fallback,hr,table,pre,.code-block,svg');
     const empty = txt.trim() === '' && !hasMedia;
     editor.classList.toggle('is-empty', empty);
     const first = editor.firstElementChild;
@@ -1521,7 +1718,7 @@
   // 判断节点内是否有实际内容（文本或图片）；仅 <br> 占位视为空
   function contentHasAnything(el) {
     if (!el) return false;
-    return (el.textContent || '').replace(/\u200b/g, '') !== '' || !!el.querySelector('img');
+    return (el.textContent || '').replace(/\u200b/g, '') !== '' || !!el.querySelector('img,.img-fallback');
   }
   // 删除空文本节点：Range.extractContents 在光标位于文本末尾时仍会产出一个空文本节点，
   // 它会让新段落看起来“有子节点”而跳过 <br> 占位，成为高度为 0 的空段，回车后光标“消失”
@@ -2463,6 +2660,7 @@
     if (k === 'o' && !e.shiftKey) { e.preventDefault(); cmdOpen(); return; }
     if (k === 'n' && !e.shiftKey) { e.preventDefault(); cmdNew(); return; }
     if (k === 'f' && !e.shiftKey) { e.preventDefault(); openFindBar(); return; }
+    if (k === 'i' && e.shiftKey) { e.preventDefault(); insertImageCmd(); return; }
   });
 
   /* ============================================================
@@ -2835,6 +3033,7 @@
     ['Ctrl + Y', '重做'],
     ['Ctrl + A', '全选整篇文档'],
     ['Ctrl + F', '查找'],
+    ['Ctrl + Shift + I', '插入图片'],
     ['Ctrl + B', '加粗 / 取消加粗'],
     ['Ctrl + I', '斜体 / 取消斜体'],
     ['Tab', '表格跳格；代码区内缩进 4 空格'],
@@ -2873,7 +3072,7 @@
       '<div class="about-sub">所见即所得 Markdown 编辑器</div></div></div>' +
       '<div class="about-p">用 Rust + WebView2 打造的所见即所得 Markdown 编辑器：点哪改哪，看到的就是排版后的效果。</div>' +
       '<div class="about-meta">内核：Rust 1.99 · tao 0.31 · wry 0.46（WebView2）<br>' +
-      '功能：实时语法转换 · 代码块语法高亮 · GFM 表格 · 文件夹清单 · 导出 HTML / PDF<br>' +
+      '功能：实时语法转换 · 代码块语法高亮 · GFM 表格 · 图片加载与插入 · 文件夹清单 · 导出 HTML / PDF<br>' +
       '在线更新：帮助 → 检查更新（下载并校验安装包后自动安装）<br>' +
       '数据目录：%APPDATA%\\KMark<br>' +
       '代码签名：自签名证书 CN=KMark（SHA256）</div>');
@@ -3205,6 +3404,7 @@
       { sep: true },
       { label: '代码块', run: insertCodeBlockCmd },
       { id: 'btn-table', label: '表格…', run: function () { openTableDialog(); } },
+      { id: 'btn-image', label: '图片…', key: 'Ctrl+Shift+I', run: insertImageCmd },
       { label: '水平线', run: insertHorizontalRuleCmd }
     ] },
     { id: 'view', label: '视图', items: [
@@ -3472,7 +3672,7 @@
   /* ---------- 启动：通知宿主已就绪 ---------- */
   bridge('ready', {});
   // 暴露给宿主调试
-  window.KMark = { getMarkdown, setMarkdown, markdownToHtml };
+  window.KMark = { getMarkdown, setMarkdown, markdownToHtml, hydrateImages };
   // 兼容旧调试别名
   window.FrostMark = window.KMark;
 
@@ -3510,6 +3710,51 @@
       editor.innerHTML = tblHtml;
       const tblMd = getMarkdown();
       check('表格往返', tblMd.includes('| A | B |') && tblMd.includes('| 1 | 2 |'));
+
+      // 5b. 图片：解析、保留原始路径、加载失败占位
+      const imgHtml = markdownToHtml('![示意图](images/示例 图.png "标题")');
+      check('图片解析: 生成 img 并保留原始路径', imgHtml.indexOf('<img') !== -1 &&
+            imgHtml.indexOf('data-md-src="images/示例 图.png"') !== -1 && imgHtml.indexOf('alt="示意图"') !== -1);
+      check('图片解析: 标题写入独立属性而不混入地址', imgHtml.indexOf('src="images/示例 图.png"') !== -1 &&
+            imgHtml.indexOf('data-md-title="标题"') !== -1);
+      editor.innerHTML = imgHtml;
+      check('图片往返: 保持 Markdown 原始路径与标题', getMarkdown() === '![示意图](images/示例 图.png "标题")', getMarkdown());
+      // 显示用 src 换成 data URL 后，保存仍写回原始路径
+      const imgEl = editor.querySelector('img');
+      imgEl.src = 'data:image/png;base64,AAAA';
+      check('图片往返: 显示 data URL 时仍写回原路径', getMarkdown() === '![示意图](images/示例 图.png "标题")', getMarkdown());
+      // 宿主返回成功/失败结果时的 DOM 变化
+      const h1 = document.createElement('p'); h1.innerHTML = '<img alt="a" src="a.png" data-md-src="a.png" data-md-alt="a">';
+      editor.innerHTML = ''; editor.appendChild(h1);
+      imgCache.set(imgKey(currentFile, 'a.png'), { ok: true, dataUrl: 'data:image/png;base64,AAAA' });
+      hydrateImages(editor);
+      check('图片加载: 成功结果渲染为 data URL', h1.firstChild.tagName === 'IMG' &&
+            h1.firstChild.getAttribute('src') === 'data:image/png;base64,AAAA' &&
+            h1.firstChild.getAttribute('data-img-state') === 'ok');
+      check('图片加载: 成功渲染后仍写回原路径', getMarkdown() === '![a](a.png)', getMarkdown());
+      const h2 = document.createElement('p'); h2.innerHTML = '<img alt="缺图" src="none.png" data-md-src="none.png" data-md-alt="缺图">';
+      editor.innerHTML = ''; editor.appendChild(h2);
+      imgCache.set(imgKey(currentFile, 'none.png'), { ok: false, error: '文件不存在' });
+      hydrateImages(editor);
+      check('图片加载: 失败时替换为占位块', h2.querySelector('.img-fallback') !== null && h2.querySelector('img') === null);
+      check('图片失败占位: 可往返为 Markdown', getMarkdown() === '![缺图](none.png)', getMarkdown());
+      check('图片失败占位: 显示路径与原因', h2.querySelector('.img-fallback-src').textContent.indexOf('none.png') !== -1 &&
+            h2.querySelector('.img-fallback-src').textContent.indexOf('文件不存在') !== -1);
+      // 插入图片：在当前段落之后追加图片段落，并保留可继续输入的空段落
+      editor.innerHTML = '<p>前文</p>';
+      const irng = document.createRange();
+      irng.selectNodeContents(editor.firstChild); irng.collapse(false);
+      const isel = window.getSelection();
+      isel.removeAllRanges(); isel.addRange(irng);
+      handlePickedImage({ ok: true, src: 'images/picked.png', name: 'picked.png', alt: 'picked', dataUrl: 'data:image/png;base64,AAAA' });
+      const afterMd = getMarkdown();
+      check('插入图片: 生成图片段落并写回相对路径', afterMd.indexOf('前文') !== -1 &&
+            afterMd.indexOf('![picked](images/picked.png)') !== -1, afterMd);
+      check('插入图片: 图片后保留空段落落点', editor.children.length >= 2 &&
+            editor.children[editor.children.length - 1].tagName === 'P' &&
+            editor.querySelector('img[data-md-src="images/picked.png"]') !== null);
+      imgCache.clear();
+      imgWaiters.clear(); imgReqInfo.clear();
 
       // 6. 输入规则：行首 "# " 变标题
       editor.innerHTML = '<p>### </p>';

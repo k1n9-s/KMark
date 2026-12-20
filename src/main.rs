@@ -56,6 +56,261 @@ fn read_text(path: &Path) -> Result<String, String> {
     }
 }
 
+/* ============================================================
+ * 图片加载：页面运行在 about:blank 源下，Markdown 里的相对路径与 file://
+ * 都不能由 WebView 直接加载。这里把本地图片读成 data URL 交给页面渲染，
+ * 远程图片则先用 WebView 直连，失败时再由系统 curl 兜底取回。
+ * ============================================================ */
+
+/// 单张图片允许的最大字节数（避免超大文件拖慢 IPC）
+const IMAGE_MAX_BYTES: u64 = 24 * 1024 * 1024;
+
+fn percent_decode_path(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hi = (b[i + 1] as char).to_digit(16);
+            let lo = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// file:///C:/a.png → C:/a.png；file://server/share/a.png → //server/share/a.png
+fn file_url_to_path(s: &str) -> Option<String> {
+    let rest = s.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let decoded = percent_decode_path(rest);
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' {
+        return Some(decoded[1..].to_string());
+    }
+    if bytes.first() == Some(&b'/') {
+        return Some(decoded);
+    }
+    Some(format!("//{}", decoded))
+}
+
+fn is_remote_or_data_src(src: &str) -> bool {
+    let l = src.trim().to_ascii_lowercase();
+    l.starts_with("http://") || l.starts_with("https://") || l.starts_with("data:") || l.starts_with("blob:")
+}
+
+/// 解析 Markdown 图片地址：支持绝对路径、相对当前文档目录的路径、file:// 与 %20 编码
+fn resolve_image_path(src: &str, doc_file: Option<&Path>) -> Result<PathBuf, String> {
+    let raw = src.trim();
+    if raw.is_empty() { return Err("图片地址为空".to_string()); }
+    if is_remote_or_data_src(raw) { return Err("该地址由页面直接加载".to_string()); }
+    let decoded = if raw.to_ascii_lowercase().starts_with("file://") {
+        file_url_to_path(raw).ok_or_else(|| "无效的 file 地址".to_string())?
+    } else {
+        percent_decode_path(raw)
+    };
+    let decoded = decoded.trim();
+    let p = PathBuf::from(decoded);
+    if p.is_absolute() { return Ok(p); }
+    // 以单个 / 或 \ 开头：相对当前文档所在盘符的根目录
+    if decoded.starts_with('/') || decoded.starts_with('\\') {
+        if let Some(doc) = doc_file {
+            if let Some(std::path::Component::Prefix(pref)) = doc.components().next() {
+                let mut root = PathBuf::from(pref.as_os_str());
+                root.push("\\"); // 盘符根目录（C: → C:\）
+                root.push(decoded.trim_start_matches(|c| c == '/' || c == '\\'));
+                return Ok(root);
+            }
+        }
+    }
+    let base = match doc_file.and_then(|d| d.parent()) {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::env::current_dir().map_err(|e| format!("无法确定文档所在目录：{}", e))?,
+    };
+    Ok(base.join(decoded))
+}
+
+fn image_mime_by_ext(ext: &str) -> Option<&'static str> {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) { return Some("image/png"); }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) { return Some("image/jpeg"); }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return Some("image/gif"); }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { return Some("image/webp"); }
+    if bytes.starts_with(b"BM") { return Some("image/bmp"); }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) { return Some("image/x-icon"); }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis") {
+        return Some("image/avif");
+    }
+    let head = &bytes[..bytes.len().min(4096)];
+    let text = String::from_utf8_lossy(head);
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    let lower: String = t.chars().take(16).collect::<String>().to_ascii_lowercase();
+    if lower.starts_with("<svg") || (lower.starts_with("<?xml") && text.contains("<svg")) {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+fn detect_image_mime(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    sniff_image_mime(bytes).or_else(|| path.extension().and_then(|e| e.to_str()).and_then(image_mime_by_ext))
+}
+
+/// 标准 Base64 编码（不引入额外依赖）
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// 展示用路径：统一成正斜杠并折叠重复分隔符（保留 UNC 的 // 前缀），避免提示里出现 C://Users// 这类写法
+fn display_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let unc = s.starts_with("//");
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for (i, ch) in s.chars().enumerate() {
+        if ch == '/' {
+            if prev_slash && !(unc && i == 1) { continue; }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 读取图片文件 → (MIME, 字节, 规范化的绝对路径)
+fn read_image_file(path: &Path) -> Result<(String, Vec<u8>, PathBuf), String> {
+    let shown = display_path(path);
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("找不到图片文件（{}）", shown),
+        std::io::ErrorKind::PermissionDenied => format!("没有读取权限（{}）", shown),
+        _ => format!("无法访问 {}：{}", shown, e),
+    })?;
+    if !meta.is_file() { return Err(format!("不是图片文件（{}）", shown)); }
+    if meta.len() > IMAGE_MAX_BYTES {
+        return Err(format!("图片过大（{:.1} MB，上限 {} MB）", meta.len() as f64 / 1048576.0, IMAGE_MAX_BYTES / 1048576));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("读取图片失败：{}", e))?;
+    if bytes.is_empty() { return Err("图片文件为空".to_string()); }
+    let mime = detect_image_mime(path, &bytes).ok_or_else(|| "不支持的图片格式".to_string())?;
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok((mime.to_string(), bytes, abs))
+}
+
+fn read_local_image(src: &str, doc_file: Option<&str>) -> Result<(PathBuf, String, Vec<u8>), String> {
+    let doc = doc_file.map(|s| s.trim()).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let path = resolve_image_path(src, doc.as_deref())?;
+    let (mime, bytes, abs) = read_image_file(&path)?;
+    Ok((abs, mime, bytes))
+}
+
+fn url_ext_mime(url: &str) -> Option<&'static str> {
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let name = clean.rsplit('/').next().unwrap_or(clean);
+    let ext = name.rsplit_once('.')?.1;
+    image_mime_by_ext(ext)
+}
+
+/// 远程图片兜底下载：用系统 curl 取回字节并编码为 data URL（返回 data URL 与字节数）
+fn fetch_remote_image(url: &str) -> Result<(String, u64), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("不支持的图片地址".to_string());
+    }
+    let out = Command::new("curl.exe")
+        .args(["-sS", "-L", "--fail", "--connect-timeout", "12", "--max-time", "45",
+            "--max-filesize", "25165824",
+            "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) KMark"])
+        .arg("--")
+        .arg(url)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法调用系统 curl：{}", e))?;
+    if !out.status.success() {
+        let code = out.status.code().unwrap_or(-1);
+        return Err(format!("无法下载网络图片（错误 {}）", code));
+    }
+    let bytes = out.stdout;
+    if bytes.is_empty() { return Err("网络图片内容为空".to_string()); }
+    if bytes.len() as u64 > IMAGE_MAX_BYTES { return Err("网络图片过大".to_string()); }
+    let mime = sniff_image_mime(&bytes).or_else(|| url_ext_mime(url)).ok_or_else(|| "无法识别网络图片格式".to_string())?;
+    let len = bytes.len() as u64;
+    Ok((format!("data:{};base64,{}", mime, base64_encode(&bytes)), len))
+}
+
+/// 生成的 Markdown 图片地址编码：空格、括号等符号转成 %XX，保证各种解析器都能识别
+fn encode_md_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '"' => out.push_str("%22"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 插入图片时写入 Markdown 的地址：位于当前文档目录下用相对路径，否则用绝对路径
+fn image_md_src(image: &Path, doc_file: Option<&Path>) -> String {
+    let abs_img = std::fs::canonicalize(image).unwrap_or_else(|_| image.to_path_buf());
+    let plain = |p: &Path| -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = s.strip_prefix("//?/UNC/") {
+            format!("//{}", rest)
+        } else if let Some(rest) = s.strip_prefix("//?/") {
+            rest.to_string()
+        } else {
+            s
+        }
+    };
+    let rel = doc_file
+        .and_then(|d| d.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .and_then(|dir| abs_img.strip_prefix(&dir).ok().map(|r| r.to_path_buf()));
+    encode_md_path(&plain(&rel.unwrap_or_else(|| abs_img.clone())))
+}
+
 /// 从命令行参数里取要打开的文件：双击关联的 .md / "打开方式" / 拖到 exe 上都会把路径作为首个参数传入
 fn startup_file_arg() -> Option<PathBuf> {
     for raw in std::env::args_os().skip(1) {
@@ -813,6 +1068,67 @@ fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bo
                 }
             }
         }
+        "readImage" => {
+            let id = data.get("id").cloned().unwrap_or(json!(0));
+            let src = data.get("src").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let file = data.get("file").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let doc = if file.is_empty() {
+                st.borrow().file.as_ref().map(|p| p.to_string_lossy().into_owned())
+            } else { Some(file) };
+            match read_local_image(&src, doc.as_deref()) {
+                Ok((abs, mime, bytes)) => {
+                    let size = bytes.len();
+                    let data_url = format!("data:{};base64,{}", mime, base64_encode(&bytes));
+                    reply(wv, "imageData", json!({
+                        "id": id, "src": src, "ok": true, "dataUrl": data_url,
+                        "path": abs.to_string_lossy(), "size": size
+                    }));
+                }
+                Err(msg) => {
+                    reply(wv, "imageData", json!({ "id": id, "src": src, "ok": false, "error": msg }));
+                }
+            }
+        }
+        "fetchImage" => {
+            let id = data.get("id").cloned().unwrap_or(json!(0));
+            let src = data.get("src").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            match fetch_remote_image(&src) {
+                Ok((data_url, size)) => {
+                    reply(wv, "imageData", json!({
+                        "id": id, "src": src, "ok": true, "dataUrl": data_url, "remote": true, "size": size
+                    }));
+                }
+                Err(msg) => {
+                    reply(wv, "imageData", json!({ "id": id, "src": src, "ok": false, "error": msg }));
+                }
+            }
+        }
+        "pickImage" => {
+            let file = data.get("file").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let doc: Option<PathBuf> = if file.is_empty() {
+                st.borrow().file.clone()
+            } else { Some(PathBuf::from(file)) };
+            let picked = FileDialog::new()
+                .set_title("选择图片")
+                .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "avif"])
+                .pick_file();
+            if let Some(p) = picked {
+                match read_image_file(&p) {
+                    Ok((mime, bytes, _abs)) => {
+                        let size = bytes.len();
+                        let md_src = image_md_src(&p, doc.as_deref());
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let alt = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
+                        let data_url = format!("data:{};base64,{}", mime, base64_encode(&bytes));
+                        reply(wv, "pickedImage", json!({
+                            "ok": true, "src": md_src, "name": name, "alt": alt,
+                            "dataUrl": data_url, "size": size
+                        }));
+                    }
+                    Err(msg) => { reply(wv, "pickedImage", json!({ "ok": false, "error": msg })); }
+                }
+            }
+        }
         "autosave" => {
             let md = data.get("markdown").and_then(|x| x.as_str()).unwrap_or("");
             let _ = std::fs::write(draft_path(), md);
@@ -1046,5 +1362,58 @@ mod tests {
         assert_eq!(same["hasUpdate"], false);
         assert!(same["asset"].is_null());
         assert!(parse_release(&json!({ "message": "Not Found" }), "1.1.0").is_err());
+    }
+
+    #[test]
+    fn base64_encodes_standard_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn image_path_resolution_supports_relative_and_encoded() {
+        let doc = Path::new(r"C:\demo\notes\a.md");
+        assert_eq!(resolve_image_path("img/图 1.png", Some(doc)).unwrap(), PathBuf::from(r"C:\demo\notes\img/图 1.png"));
+        assert_eq!(resolve_image_path("img/%E5%9B%BE%201.png", Some(doc)).unwrap(), PathBuf::from(r"C:\demo\notes\img/图 1.png"));
+        assert_eq!(resolve_image_path(r"D:\pics\b.png", Some(doc)).unwrap(), PathBuf::from(r"D:\pics\b.png"));
+        assert_eq!(resolve_image_path("file:///C:/pics/c.png", Some(doc)).unwrap(), PathBuf::from("C:/pics/c.png"));
+        assert_eq!(resolve_image_path("/assets/d.png", Some(doc)).unwrap(), PathBuf::from(r"C:\assets\d.png"));
+        assert!(resolve_image_path("https://example.com/a.png", Some(doc)).is_err());
+    }
+
+    #[test]
+    fn image_md_src_is_relative_inside_doc_dir_and_encoded() {
+        let base = std::env::temp_dir().join(format!("kmark_img_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let docs = base.join("docs");
+        let pics = docs.join("pics");
+        std::fs::create_dir_all(&pics).unwrap();
+        let doc = docs.join("a.md");
+        std::fs::write(&doc, "# a").unwrap();
+        let inside = pics.join("my pic (1).png");
+        std::fs::write(&inside, b"x").unwrap();
+        let src = image_md_src(&inside, Some(&doc));
+        assert_eq!(src, "pics/my%20pic%20%281%29.png");
+        // 编码后的地址能够解析回同一文件
+        let back = resolve_image_path(&src, Some(&doc)).unwrap();
+        assert_eq!(std::fs::canonicalize(back).unwrap(), std::fs::canonicalize(&inside).unwrap());
+        let outside = base.join("outside.png");
+        std::fs::write(&outside, b"x").unwrap();
+        let abs = image_md_src(&outside, Some(&doc));
+        assert!(abs.ends_with("outside.png") && (abs.contains(":/") || abs.starts_with("//")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn image_mime_detection() {
+        assert_eq!(sniff_image_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]), Some("image/png"));
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(sniff_image_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"), Some("image/svg+xml"));
+        assert_eq!(image_mime_by_ext("JPG"), Some("image/jpeg"));
+        assert_eq!(url_ext_mime("https://x.test/a/b.webp?x=1"), Some("image/webp"));
+        assert_eq!(url_ext_mime("https://x.test/a/b"), None);
     }
 }

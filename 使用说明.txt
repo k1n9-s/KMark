@@ -1,4 +1,4 @@
-﻿KMark 1.1.0 — 所见即所得 Markdown 编辑器
+﻿KMark 1.2.0 — 所见即所得 Markdown 编辑器
 ==========================================
 
 【这是什么程序】
@@ -6,13 +6,13 @@
 编辑：点哪改哪，看到的始终是渲染后的效果，不出现
 ```、##、** 这类源码符号。
 
-  单文件 exe，约 1.1 MB，免安装，双击即用；支持命令行/关联打开文件与在线更新。
+  单文件 exe，约 1.2 MB，免安装，双击即用；支持命令行/关联打开文件与在线更新。
 
 【为什么是 WebView2】
 本版从 egui 原生界面改为 WebView2 内核（Windows 10/11 系统自带的
 Edge 运行时，无需单独安装）。编辑器是 contenteditable 富文本区，
 支持真正的全文连续编辑——光标可以自由跨段落，框选可以跨样式删除。
-不再打包 Chromium，程序体积仍然不到 1 MB。
+不再打包 Chromium，程序体积仍然很小（约 1.2 MB）。
 
 【如何运行】
 1. 解压后双击 KMark.exe 即可，无需安装、无需配置。
@@ -22,10 +22,10 @@ Edge 运行时，无需单独安装）。编辑器是 contenteditable 富文本�
 3. 首次运行会在 %APPDATA%\KMark\ 下创建数据目录（存放草稿和
    WebView2 缓存），属正常现象。
    如果本机以前用过旧名 FrostMark，首次启动会自动把旧目录里的草稿
-   和「上次打开的文件夹」复制到新目录，原有内容不丢。
+   和设置复制到新目录，原有内容不丢。
 
 【安装程序（Setup）】
-KMark-1.1.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：
+KMark-1.2.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：
 1. 在「文件资源管理器」里双击运行，会先弹一次管理员确认（UAC），点「是」后进入向导。
    （安装包启动时即以管理员身份解包，避免在临时目录受限的电脑上出现「无法创建
    目录 …\Temp\is-*.tmp，错误 5: 拒绝访问」。）
@@ -42,7 +42,7 @@ KMark-1.1.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
    卸载默认保留 %APPDATA%\KMark 里的草稿与设置，交互式卸载会询问是否一并删除；
    安装目录里的 THIRD-PARTY-NOTICES.txt 为随程序分发的第三方组件许可声明。
 7. 静默安装（批量部署，请在管理员命令行中运行）：
-   KMark-1.1.0-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="安装目录"]
+   KMark-1.2.0-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="安装目录"]
    静默卸载："C:\Program Files\KMark\Uninstall.exe" /VERYSILENT /SUPPRESSMSGBOXES
 8. 如果安装程序仍报临时目录相关错误（例如「安装程序无法创建目录 …\Temp\is-*.tmp」），
    可以直接使用绿色版：把 KMark.exe 复制到任意文件夹双击即可运行，功能与安装版完全相同。
@@ -93,7 +93,7 @@ KMark-1.1.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
     粘贴 Ctrl+V / 删除 Delete / 全选 Ctrl+A / 查找… Ctrl+F
   - 格式：加粗 Ctrl+B / 斜体 Ctrl+I / 行内代码 / 删除线 /
     段落样式 ▸（正文、一级~六级标题）/ 无序列表 / 有序列表 / 任务列表 /
-    引用 / 代码块 / 表格… / 水平线
+    引用 / 代码块 / 表格… / 图片… Ctrl+Shift+I / 水平线
   - 视图：侧栏 / 显示大纲 / 显示文件清单 / 查找栏 / 主题 ▸（深色、浅色）
   - 帮助：检查更新… / 快捷键一览 / 关于 KMark
   - 菜单项左侧打 ✓ 表示当前生效状态（如加粗、侧栏开关、当前主题）；
@@ -171,6 +171,20 @@ KMark-1.1.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
   光标停在粗体/斜体里按 Ctrl+B / Ctrl+I 可退出该格式继续输入
 · Markdown 渲染：标题、粗体斜体、删除线、行内代码、围栏代码块、
   引用、有序/无序列表、任务列表、表格、链接、图片、水平线
+· 图片加载与插入：
+  - 支持标准 Markdown 图片语法 `![说明](地址)`，也可带标题 `![说明](地址 "标题")`；
+    地址支持带空格的路径（加尖括号 <...> 或写成 %20）、Windows 反斜杠路径
+  - 本地图片按当前文档所在目录解析相对路径（如 images/图.png、./pic.png、
+    ../a.png），也支持绝对路径（C://... 或 D:/...）与 file:/// 地址；
+    http / https 远程图片可直接加载
+  - 本地图片在编辑区按纸面宽度自适应显示；保存时仍写回原始 Markdown 路径，
+    不会把图片内容或 data URL 写进 .md 文件
+  - 图片找不到或网络加载失败时显示虚线占位块（含路径与失败原因），
+    原始地址不丢失，放回图片文件后重新打开文档即可恢复
+  - 菜单「格式 → 图片…」（Ctrl+Shift+I）选择本地图片插入：图片位于当前文档
+    目录内时写成相对路径（特殊字符自动转义为 %XX），否则写绝对路径，
+    并在图片后留一个空段落方便继续输入
+  - 支持内联 data URL 图片；导出 HTML / PDF 时图片随文档一并输出
 · 文件操作：新建、打开、保存、另存为（原生文件对话框）
 · 打开文件夹：点菜单「文件 → 打开文件夹…」选择目录，侧栏自动切到「文件」页，
   递归列出该目录下所有 .md / .markdown（跳过 .git 等隐藏目录），
@@ -214,6 +228,7 @@ KMark-1.1.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
   Ctrl + S          保存
   Ctrl + Shift + S  另存为
   Ctrl + F          打开查找栏
+  Ctrl + Shift + I  插入图片
   Ctrl + A          全选整篇文档（含代码块与表格），可直接删除或覆盖输入
   Ctrl + B          加粗 / 取消加粗（光标在粗体内则退出粗体）
   Ctrl + I          斜体 / 取消斜体（光标在斜体内则退出斜体）
@@ -237,5 +252,7 @@ KMark-1.1.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
               不随程序分发，因此安装包很小）
   在线更新    调用系统自带的 curl.exe 访问 GitHub Releases API 并下载安装包，
               用 certutil.exe 校验 SHA-256；全程无黑窗、不额外依赖第三方库
+  图片加载    本地图片（相对路径、绝对路径、file://）由宿主读成 data URL 交给页面；
+              远程图片先由 WebView 直接加载，失败时再由系统 curl.exe 兜底下载
   程序为 Windows GUI 子系统，启动后不弹出黑色控制台窗口。
   代码签名：自签名证书 CN=KMark，SHA256，带 DigiCert 时间戳。

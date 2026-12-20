@@ -394,6 +394,28 @@ body.col-resizing *{cursor:col-resize!important}
 #editor h5{font-size:1em}
 #editor h6{font-size:.95em; color:var(--weak); letter-spacing:.02em}
 #editor p{margin:.68em 0}
+/* 图片：随纸面宽度自适应；加载中与加载失败都有占位，不出现空白塌陷 */
+#editor img{
+  max-width:100%; height:auto; border-radius:10px; vertical-align:middle; margin:.3em 0;
+  border:1px solid var(--border); box-shadow:0 6px 20px var(--shadow-sm);
+}
+#editor img[data-img-state="loading"]{
+  display:inline-block; min-width:180px; min-height:92px; padding:30px 16px; box-sizing:border-box;
+  border:1px dashed var(--border-strong); border-radius:10px; background:var(--input-bg);
+  color:var(--faint); font-size:12.5px; line-height:1.5; text-align:center; box-shadow:none;
+}
+#editor .img-fallback{
+  display:inline-flex; align-items:center; gap:10px; max-width:100%; margin:.3em 0; padding:9px 13px;
+  border:1px dashed var(--border-strong); border-radius:10px; background:var(--input-bg);
+  color:var(--weak); font-size:12.5px; line-height:1.5; vertical-align:middle; user-select:none;
+}
+#editor .img-fallback-ic{color:var(--accent); font-size:14px; flex:0 0 auto}
+#editor .img-fallback-main{display:flex; flex-direction:column; min-width:0; gap:1px}
+#editor .img-fallback-title{color:var(--heading); font-weight:600}
+#editor .img-fallback-src{
+  color:var(--faint); font-family:var(--font-mono); font-size:11px;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:420px;
+}
 #editor ul,#editor ol{margin:.68em 0; padding-left:1.6em}
 #editor li{margin:.28em 0}
 #editor li::marker{color:var(--accent); font-weight:600}

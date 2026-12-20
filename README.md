@@ -16,7 +16,7 @@
 
 KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它不把 Markdown 源码和预览分栏，而是在同一个富文本编辑区里直接编辑排版后的内容：输入 `# ` 立刻变成标题，输入 `**粗体**` 立刻加粗，全程不闪源码。
 
-- 单文件 `KMark.exe` 约 **1 MB**，免安装、双击即用（另提供带快捷方式与卸载的安装程序）
+- 单文件 `KMark.exe` 约 **1.2 MB**，免安装、双击即用（另提供带快捷方式与卸载的安装程序）
 - 界面与 Markdown 解析、语法高亮均为**原创实现**，不依赖任何第三方前端 JS/CSS 库
 - 复用 Windows 自带的 Microsoft Edge WebView2 运行时，不打包 Chromium
 
@@ -27,6 +27,7 @@ KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它�
 - 所见即所得输入规则：行首 `# `、`- `、`1. `、`> `、```` ``` ````、`---` 即时转换；行内 `**粗体**`、`*斜体*`、`~~删除线~~`、`` `行内代码` `` 即时生效
 - 全文连续编辑：光标可跨段落移动、框选可跨样式删除；段落回车不继承粗体/斜体/行内代码格式，引用内回车留在引用、空行再回车退出
 - 光标直接点选 → 编辑，不进入源码模式；`Ctrl+A` 全选删除后回到干净的单空段落
+- 图片：支持标准 Markdown 图片语法 `![说明](地址)`（可带标题、尖括号或 `%20` 空格路径），地址可为相对当前文档目录的路径、绝对路径、`file:///`、`http(s)://` 或 `data:` URL；本地图片直接渲染并随纸面宽度自适应，保存时仍写回原始路径；缺失或加载失败显示带路径与原因的占位块；菜单「格式 → 图片…」（`Ctrl+Shift+I`）选择本地图片插入，文档目录内自动写相对路径
 
 **代码块与表格**
 
@@ -50,8 +51,8 @@ KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它�
 
 | 文件 | 说明 |
 |---|---|
-| `KMark-1.1.0-win-x64-Setup.exe` | Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：默认装到 `C:\Program Files\KMark`，创建快捷方式，登记 `.md` / `.markdown` 的「打开方式」，登记到「设置 → 应用」，缺失 WebView2 时引导安装 |
-| `KMark-1.1.0-win-x64.zip` | 绿色版压缩包：解压后双击 `KMark.exe` 即可运行，无需安装 |
+| `KMark-1.2.0-win-x64-Setup.exe` | Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：默认装到 `C:\Program Files\KMark`，创建快捷方式，登记 `.md` / `.markdown` 的「打开方式」，登记到「设置 → 应用」，缺失 WebView2 时引导安装 |
+| `KMark-1.2.0-win-x64.zip` | 绿色版压缩包：解压后双击 `KMark.exe` 即可运行，无需安装 |
 | `KMark-CodeSign.cer` / `安装证书.bat` | KMark 自签名代码签名证书及一键导入脚本（可减少 SmartScreen 提示） |
 
 **系统要求**：Windows 10 / 11 x64，系统需有 Microsoft Edge WebView2 运行时（Windows 11 及较新的 Windows 10 已自带）。
@@ -69,6 +70,7 @@ KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它�
 | `Ctrl + S` | 保存 |
 | `Ctrl + Shift + S` | 另存为 |
 | `Ctrl + F` | 打开查找栏 |
+| `Ctrl + Shift + I` | 插入图片 |
 | `Ctrl + A` | 全选整篇文档（含代码块与表格） |
 | `Ctrl + B` | 加粗 / 取消加粗（光标在粗体内则退出粗体） |
 | `Ctrl + I` | 斜体 / 取消斜体 |
@@ -99,16 +101,16 @@ cargo build --release
 bash installer/build-inno.sh
 ```
 
-输出为 `installer/out/KMark-1.1.0-win-x64-Setup.exe`。脚本只打包本地已构建的 `target/release/kmark.exe`，不会自动编译或签名（签名需自备证书与 `signtool`）。
+输出为 `installer/out/KMark-1.2.0-win-x64-Setup.exe`。脚本只打包本地已构建的 `target/release/kmark.exe`，不会自动编译或签名（签名需自备证书与 `signtool`）。
 
 ## 项目结构
 
 ```
 KMark/
-├─ src/main.rs            Rust 宿主：窗口、WebView2、单实例与文件转交、文件对话框、PDF 导出、在线更新、草稿与设置
+├─ src/main.rs            Rust 宿主：窗口、WebView2、单实例与文件转交、文件对话框、图片加载桥接、PDF 导出、在线更新、草稿与设置
 ├─ web/
 │  ├─ index.html          编辑器页面与样式
-│  └─ app.js              Markdown ⇄ HTML 转换、所见即所得输入规则、代码高亮、表格、菜单等
+│  └─ app.js              Markdown ⇄ HTML 转换、所见即所得输入规则、图片渲染、代码高亮、表格、菜单等
 ├─ assets/                icon（.ico/.png）、.rc 版本资源、32×32 窗口图标像素
 ├─ installer/
 │  ├─ KMark.iss           Inno Setup 安装脚本
