@@ -3,8 +3,11 @@
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop, EventLoopProxy},
@@ -23,6 +26,13 @@ use webview2_com::PrintToPdfCompletedHandler;
 /// 32x32 RGBA 图标像素（与 assets/kmark.ico 同源母版生成），用于窗口/任务栏图标
 const ICON_32_RGBA: &[u8] = include_bytes!("../assets/kmark_32.rgba");
 
+/// 当前程序版本（与 Cargo.toml / 安装程序保持一致）
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 在线更新数据源：GitHub Releases 最新正式版；可用环境变量 KMARK_UPDATE_API 或 settings.json 的 updateApi 覆盖（便于镜像/测试）
+const UPDATE_API_DEFAULT: &str = "https://api.github.com/repos/k1n9-s/KMark/releases/latest";
+/// 创建子进程时不弹出控制台黑窗
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 const DEFAULT_MD: &str = "# 欢迎使用 KMark\n\n这是一个真正所见即所得的 Markdown 编辑器——点击任意位置直接编辑，看到的始终是渲染后的效果。\n\n## 快捷操作\n\n- `Ctrl + N` 新建文档\n- `Ctrl + O` 打开文档\n- `Ctrl + S` 保存文档\n- `Ctrl + Shift + S` 另存为\n- `Ctrl + F` 查找\n\n## 所见即所得\n\n试着输入 `**粗体**`、`*斜体*`，行首输入 `# ` 变标题、`- ` 变列表、`> ` 变引用——输入即时生效，无需切换源码。\n\n> 全文连续编辑，点哪改哪，输入即时排版。\n";
 
 #[derive(Debug)]
@@ -30,6 +40,61 @@ enum UserEvent {
     Ipc(String),
     PdfDone(bool),
     Quit,
+    /// 更新检查完成：Ok(版本信息) / Err({ error, silent })
+    UpdateChecked(Result<Value, Value>),
+    UpdateProgress { received: u64, total: u64 },
+    UpdateDownloaded(Result<PathBuf, String>),
+}
+
+/// 读取文本文件：去掉 UTF-8 BOM；非 UTF-8 文件按有损编码兜底，避免直接打不开
+fn read_text(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s.to_string()),
+        Err(_) => Ok(String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
+/// 从命令行参数里取要打开的文件：双击关联的 .md / "打开方式" / 拖到 exe 上都会把路径作为首个参数传入
+fn startup_file_arg() -> Option<PathBuf> {
+    for raw in std::env::args_os().skip(1) {
+        let s = raw.to_string_lossy();
+        let s = s.trim().trim_matches('"');
+        if s.is_empty() || s.starts_with('-') || s.starts_with('/') { continue; }
+        let pb = PathBuf::from(s);
+        let pb = if pb.is_absolute() {
+            pb
+        } else {
+            std::env::current_dir().map(|d| d.join(&pb)).unwrap_or(pb)
+        };
+        if pb.is_file() { return Some(pb); }
+    }
+    None
+}
+
+fn open_request_path() -> PathBuf { app_dir().join("open-request.txt") }
+
+/// 已有实例在运行时，把"请打开这个文件"的请求落盘（先写临时文件再改名，避免对方读到半截路径）
+fn send_open_request(path: &Path) {
+    let target = open_request_path();
+    let tmp = app_dir().join("open-request.tmp");
+    if std::fs::write(&tmp, path.to_string_lossy().as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &target);
+    }
+}
+
+/// 主实例轮询：取走并消费打开请求
+fn take_open_request() -> Option<PathBuf> {
+    let p = open_request_path();
+    if !p.is_file() { return None; }
+    let txt = std::fs::read_to_string(&p).ok();
+    let _ = std::fs::remove_file(&p);
+    let s = txt.unwrap_or_default();
+    let s = s.trim();
+    if s.is_empty() { return None; }
+    let pb = PathBuf::from(s);
+    if pb.is_file() { Some(pb) } else { None }
 }
 
 fn app_dir() -> PathBuf {
@@ -67,6 +132,10 @@ struct State {
     dirty: bool,
     dark: bool,
     folder: Option<PathBuf>,
+    /// 启动参数指定的文件，等前端就绪（ready）后加载
+    pending_open: Option<PathBuf>,
+    /// 正在下载更新安装包，防止重复触发
+    updating: bool,
 }
 
 fn settings_path() -> PathBuf { app_dir().join("settings.json") }
@@ -105,6 +174,245 @@ fn save_folder(dir: &std::path::Path) {
 fn load_sidebar_width() -> Option<f64> {
     let n = read_settings_at(&settings_path()).get("sidebarWidth")?.as_f64()?;
     if n.is_finite() && (100.0..=1000.0).contains(&n) { Some(n) } else { None }
+}
+
+/* ============================================================
+ * 在线更新：查询 GitHub Releases → 下载安装包 → 校验 → 启动安装程序并自动重启
+ * ============================================================ */
+
+fn update_api_url() -> String {
+    if let Ok(u) = std::env::var("KMARK_UPDATE_API") {
+        let u = u.trim();
+        if !u.is_empty() { return u.to_string(); }
+    }
+    if let Some(u) = read_settings_at(&settings_path()).get("updateApi").and_then(|v| v.as_str()) {
+        let u = u.trim();
+        if !u.is_empty() { return u.to_string(); }
+    }
+    UPDATE_API_DEFAULT.to_string()
+}
+
+fn parse_version_nums(s: &str) -> Vec<u64> {
+    let v = s.trim().trim_start_matches(['v', 'V']);
+    let core = v.split(['-', '+']).next().unwrap_or("");
+    core.split('.')
+        .map(|p| p.trim().parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// latest 是否比 current 新（按点分数字逐段比较，缺少的段视为 0）
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    let a = parse_version_nums(latest);
+    let b = parse_version_nums(current);
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        if x != y { return x > y; }
+    }
+    false
+}
+
+/// 把 GitHub "latest release" JSON 整理成前端使用的结构
+fn parse_release(v: &Value, current: &str) -> Result<Value, String> {
+    let tag = v.get("tag_name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if tag.is_empty() {
+        let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("缺少版本号");
+        return Err(format!("更新服务返回异常：{}", msg));
+    }
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(&version, current);
+    let assets = v.get("assets").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    // 优先取带 Setup 的安装包，其次才考虑单独的 KMark.exe
+    let asset_of = |a: &Value| -> Option<Value> {
+        let name = a.get("name")?.as_str()?.to_string();
+        let url = a.get("browser_download_url")?.as_str()?.to_string();
+        if name.is_empty() || url.is_empty() { return None; }
+        Some(json!({
+            "name": name,
+            "size": a.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+            "url": url,
+            "digest": a.get("digest").and_then(|x| x.as_str()).unwrap_or(""),
+        }))
+    };
+    let is_setup = |a: &Value| -> bool {
+        a.get("name").and_then(|x| x.as_str())
+            .map(|n| { let l = n.to_lowercase(); l.ends_with(".exe") && l.contains("setup") })
+            .unwrap_or(false)
+    };
+    let is_bare_exe = |a: &Value| -> bool {
+        a.get("name").and_then(|x| x.as_str())
+            .map(|n| n.eq_ignore_ascii_case("KMark.exe"))
+            .unwrap_or(false)
+    };
+    let asset = assets.iter().find(|a| is_setup(a))
+        .or_else(|| assets.iter().find(|a| is_bare_exe(a)))
+        .and_then(asset_of);
+    Ok(json!({
+        "current": current,
+        "version": version,
+        "tag": tag,
+        "name": v.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+        "notes": v.get("body").and_then(|x| x.as_str()).unwrap_or(""),
+        "url": v.get("html_url").and_then(|x| x.as_str()).unwrap_or(""),
+        "publishedAt": v.get("published_at").and_then(|x| x.as_str()).unwrap_or(""),
+        "hasUpdate": has_update,
+        "asset": asset.unwrap_or(Value::Null),
+    }))
+}
+
+fn run_curl_json(url: &str, current: &str) -> Result<Vec<u8>, String> {
+    let out = Command::new("curl.exe")
+        .args(["-sS", "-L", "--fail", "--connect-timeout", "12", "--max-time", "30",
+            "-H", &format!("User-Agent: KMark/{}", current),
+            "-H", "Accept: application/vnd.github+json", "--", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法调用系统 curl：{}", e))?;
+    if !out.status.success() {
+        let code = out.status.code().unwrap_or(-1);
+        return Err(format!("无法连接更新服务器（网络错误 {}），请检查网络后重试", code));
+    }
+    Ok(out.stdout)
+}
+
+fn spawn_update_check(proxy: EventLoopProxy<UserEvent>, silent: bool) {
+    let api = update_api_url();
+    let current = APP_VERSION.to_string();
+    std::thread::spawn(move || {
+        let res = (|| -> Result<Value, String> {
+            let body = run_curl_json(&api, &current)?;
+            let v: Value = serde_json::from_slice(&body)
+                .map_err(|_| "更新服务返回了无法解析的数据".to_string())?;
+            let mut info = parse_release(&v, &current)?;
+            info["silent"] = json!(silent);
+            Ok(info)
+        })();
+        let payload = match res {
+            Ok(info) => Ok(info),
+            Err(msg) => Err(json!({ "silent": silent, "error": msg })),
+        };
+        let _ = proxy.send_event(UserEvent::UpdateChecked(payload));
+    });
+}
+
+/// 用系统 certutil 计算文件 SHA-256（不引入额外依赖）
+fn sha256_file(path: &Path) -> Option<String> {
+    let out = Command::new("certutil.exe")
+        .args(["-hashfile"])
+        .arg(path)
+        .arg("SHA256")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() { return None; }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let t: String = line.trim().chars().filter(|c| !c.is_whitespace()).collect();
+        if t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(t.to_lowercase());
+        }
+    }
+    None
+}
+
+fn spawn_update_download(proxy: EventLoopProxy<UserEvent>, url: String, name: String, size: u64, digest: String) {
+    std::thread::spawn(move || {
+        let res = (|| -> Result<PathBuf, String> {
+            if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://")) {
+                return Err("更新地址不受支持".to_string());
+            }
+            let dir = app_dir().join("updates");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新目录：{}", e))?;
+            let safe: String = name.chars()
+                .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' })
+                .collect();
+            let dest = dir.join(if safe.is_empty() { "KMark-Update-Setup.exe".to_string() } else { safe });
+            let _ = std::fs::remove_file(&dest);
+            let mut child = Command::new("curl.exe")
+                .args(["-L", "--fail", "--silent", "--show-error", "--connect-timeout", "15", "--max-time", "1200", "-o"])
+                .arg(&dest)
+                .arg(&url)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("无法启动下载：{}", e))?;
+            let mut last = 0u64;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        if let Ok(md) = std::fs::metadata(&dest) {
+                            let len = md.len();
+                            if len != last {
+                                last = len;
+                                let _ = proxy.send_event(UserEvent::UpdateProgress { received: len, total: size });
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(e) => return Err(format!("下载被中断：{}", e)),
+                }
+            }
+            let status = child.wait().map_err(|e| format!("下载失败：{}", e))?;
+            if !status.success() {
+                let mut errbuf = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = se.read_to_string(&mut errbuf);
+                }
+                let _ = std::fs::remove_file(&dest);
+                let tail = errbuf.lines().last().unwrap_or("").trim().to_string();
+                return Err(format!("下载安装包失败{}", if tail.is_empty() { String::new() } else { format!("：{}", tail) }));
+            }
+            let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+            if size > 0 && got != size {
+                let _ = std::fs::remove_file(&dest);
+                return Err(format!("安装包大小校验失败（期望 {} 字节，实际 {} 字节）", size, got));
+            }
+            if let Some(expect) = digest.strip_prefix("sha256:") {
+                let expect = expect.trim().to_lowercase();
+                if !expect.is_empty() {
+                    let actual = sha256_file(&dest).ok_or_else(|| "无法校验安装包指纹（certutil 不可用）".to_string())?;
+                    if actual != expect {
+                        let _ = std::fs::remove_file(&dest);
+                        return Err("安装包 SHA-256 校验失败，已删除并中止更新".to_string());
+                    }
+                }
+            }
+            let total = if size > 0 { size } else { got };
+            let _ = proxy.send_event(UserEvent::UpdateProgress { received: got, total });
+            Ok(dest)
+        })();
+        let _ = proxy.send_event(UserEvent::UpdateDownloaded(res));
+    });
+}
+
+/// ShellExecute 封装：触发 UAC 提权（安装程序要求管理员权限）或打开链接
+fn shell_execute(verb: &str, target: &str, params: Option<&str>) -> Result<(), isize> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let verb_w = HSTRING::from(verb);
+    let file_w = HSTRING::from(target);
+    let params_w = HSTRING::from(params.unwrap_or(""));
+    let r = unsafe {
+        if params.is_some() {
+            ShellExecuteW(None, &verb_w, &file_w, &params_w, None, SW_SHOWNORMAL)
+        } else {
+            ShellExecuteW(None, &verb_w, &file_w, None, None, SW_SHOWNORMAL)
+        }
+    };
+    let code = r.0 as isize;
+    if code > 32 { Ok(()) } else { Err(code) }
+}
+
+fn launch_installer(path: &Path) -> Result<(), String> {
+    match shell_execute("runas", &path.to_string_lossy(), Some("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1")) {
+        Ok(()) => Ok(()),
+        Err(1223) => Err("已取消安装：需要允许管理员权限才能完成更新".to_string()),
+        Err(code) => Err(format!("无法启动安装程序（错误码 {}）", code)),
+    }
 }
 
 /// 递归扫描目录下的 Markdown 文件（.md / .markdown），返回 [{rel, path}]。
@@ -209,7 +517,8 @@ fn focus_existing_window() {
         let n = GetWindowTextW(hwnd, &mut buf);
         if n > 0 {
             let title = String::from_utf16_lossy(&buf[..n as usize]);
-            if title.starts_with("KMark - ") { ctx.best = hwnd.0 as isize; }
+            // 初始标题是 "KMark - Markdown 编辑器"，加载文档后由 set_title 改成 "<文件名> - KMark"
+            if title.starts_with("KMark - ") || title.ends_with(" - KMark") { ctx.best = hwnd.0 as isize; }
         }
         BOOL(1)
     }
@@ -243,8 +552,13 @@ fn build_webview(window: &tao::window::Window, html: &str, proxy: &EventLoopProx
 }
 
 fn main() {
+    // 关联 .md 双击 / "打开方式" / 拖到 exe 上：命令行会带上文件路径
+    let startup_file = startup_file_arg();
+
     // 单实例保护：第二次双击只唤起已有窗口，不再拉起第二个浏览器进程组
     if let Some(_existing) = acquire_single_instance() {
+        // 已有实例在跑：把要打开的文件转交给它，并把窗口唤到前台
+        if let Some(p) = &startup_file { send_open_request(p); }
         focus_existing_window();
         return;
     }
@@ -275,7 +589,11 @@ fn main() {
     let html = html_tpl.replace("<!--APP_SCRIPT-->", &format!("<script>\n{}\n</script>", script));
 
     let selftest = std::env::var("KMARK_SELFTEST").is_ok() || std::env::var("FROSTMARK_SELFTEST").is_ok();
-    let state = Rc::new(RefCell::new(State { dark: true, ..Default::default() }));
+    let state = Rc::new(RefCell::new(State {
+        dark: true,
+        pending_open: startup_file,
+        ..Default::default()
+    }));
 
     let proxy_for_pdf = proxy.clone();
 
@@ -303,7 +621,6 @@ fn main() {
     let wv_loop = Rc::new(webview);
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(UserEvent::Ipc(msg)) => {
                 handle_message(&wv_loop, &msg, &state, selftest, &proxy_for_pdf);
@@ -311,14 +628,60 @@ fn main() {
             Event::UserEvent(UserEvent::PdfDone(ok)) => {
                 reply(&wv_loop, "toast", json!(if ok { "PDF 已导出" } else { "PDF 导出失败" }));
             }
+            Event::UserEvent(UserEvent::UpdateChecked(res)) => {
+                match res {
+                    Ok(info) => reply(&wv_loop, "updateResult", info),
+                    Err(e) => reply(&wv_loop, "updateResult", e),
+                }
+            }
+            Event::UserEvent(UserEvent::UpdateProgress { received, total }) => {
+                reply(&wv_loop, "updateProgress", json!({ "received": received, "total": total }));
+            }
+            Event::UserEvent(UserEvent::UpdateDownloaded(res)) => {
+                match res {
+                    Ok(path) => {
+                        if std::env::var("KMARK_UPDATE_NO_LAUNCH").is_ok() {
+                            // 测试钩子：验证下载与校验，但不真正拉起安装程序
+                            state.borrow_mut().updating = false;
+                            reply(&wv_loop, "updateError", json!("测试模式：安装包已下载并通过校验（未启动安装程序）"));
+                        } else {
+                            match launch_installer(&path) {
+                                Ok(()) => {
+                                    reply(&wv_loop, "updateLaunching", json!({}));
+                                    let p = proxy_for_pdf.clone();
+                                    std::thread::spawn(move || {
+                                        std::thread::sleep(Duration::from_millis(600));
+                                        let _ = p.send_event(UserEvent::Quit);
+                                    });
+                                }
+                                Err(msg) => {
+                                    state.borrow_mut().updating = false;
+                                    reply(&wv_loop, "updateError", json!(msg));
+                                }
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        state.borrow_mut().updating = false;
+                        reply(&wv_loop, "updateError", json!(msg));
+                    }
+                }
+            }
             Event::UserEvent(UserEvent::Quit) => {
                 *control_flow = ControlFlow::Exit;
+                return;
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 *control_flow = ControlFlow::Exit;
+                return;
             }
             _ => {}
         }
+        // 轮询"第二实例转交的打开文件请求"：双击另一个 .md 时当前窗口直接切过去
+        if let Some(p) = take_open_request() {
+            open_external_file(&wv_loop, &state, &p);
+        }
+        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250));
     });
 }
 
@@ -379,20 +742,53 @@ fn export_pdf(wv: &WebView, path: &std::path::Path, proxy: &EventLoopProxy<UserE
     }
 }
 
+/// 把外部请求（启动参数 / 第二实例转交）的文件加载进当前窗口
+fn open_external_file(wv: &WebView, st: &Rc<RefCell<State>>, path: &Path) {
+    match read_text(path) {
+        Ok(md) => {
+            {
+                let mut s = st.borrow_mut();
+                s.file = Some(path.to_path_buf());
+                s.dirty = false;
+                set_title(wv, &s);
+            }
+            reply(wv, "load", json!({ "markdown": md, "file": path.to_string_lossy() }));
+        }
+        Err(e) => {
+            reply(wv, "toast", json!(format!("无法打开文件：{}", e)));
+        }
+    }
+}
+
 fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bool, pdf_proxy: &EventLoopProxy<UserEvent>) {
+    let proxy = pdf_proxy;
     let v: Value = match serde_json::from_str(raw) { Ok(x) => x, Err(_) => return };
     let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
     let data = v.get("data").cloned().unwrap_or(json!({}));
     match action {
         "ready" => {
-            let (md, _) = read_initial();
+            // 启动参数指定了文件（双击 .md / 打开方式）就直接加载它，而不是恢复草稿
+            let pending = st.borrow_mut().pending_open.take();
+            let (md, file) = match pending {
+                Some(p) => match read_text(&p) {
+                    Ok(md) => {
+                        let mut s = st.borrow_mut();
+                        s.file = Some(p.clone());
+                        s.dirty = false;
+                        (md, p.to_string_lossy().into_owned())
+                    }
+                    Err(_) => { let (md, _) = read_initial(); (md, String::new()) }
+                },
+                None => { let (md, _) = read_initial(); (md, String::new()) }
+            };
             let dark = st.borrow().dark;
+            reply(wv, "appVersion", json!({ "version": APP_VERSION }));
             reply(wv, "setTheme", json!(if dark { "dark" } else { "light" }));
             // 侧栏宽度偏好：先于 load 下发，编辑区首帧就按用户上次拖出的比例布局
             if let Some(sw) = load_sidebar_width() {
                 reply(wv, "sidebarWidth", json!(sw));
             }
-            reply(wv, "load", json!({ "markdown": md, "file": "" }));
+            reply(wv, "load", json!({ "markdown": md, "file": file }));
             set_title(wv, &st.borrow());
             // 恢复上次打开的文件夹清单
             if let Some(dir) = load_folder() {
@@ -400,7 +796,12 @@ fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bo
                 st.borrow_mut().folder = Some(dir.clone());
                 reply(wv, "folderFiles", json!({ "dir": dir.to_string_lossy(), "files": files }));
             }
-            if selftest { reply(wv, "runSelfTest", json!({})); }
+            if selftest {
+                reply(wv, "runSelfTest", json!({}));
+            } else if std::env::var("KMARK_NO_UPDATE_CHECK").is_err() {
+                // 启动后静默检查一次更新：有新版本只在顶栏亮出提示，不打扰使用
+                spawn_update_check(proxy.clone(), true);
+            }
         }
         "openFolder" => {
             let start = st.borrow().folder.clone();
@@ -418,15 +819,16 @@ fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bo
             let p = data.get("path").and_then(|x| x.as_str()).unwrap_or("");
             if !p.is_empty() {
                 let pb = PathBuf::from(p);
-                if let Ok(md) = std::fs::read_to_string(&pb) {
-                    let mut s = st.borrow_mut();
-                    s.file = Some(pb.clone());
-                    s.dirty = false;
-                    set_title(wv, &s);
-                    drop(s);
-                    reply(wv, "load", json!({ "markdown": md, "file": pb.to_string_lossy() }));
-                } else {
-                    reply(wv, "toast", json!("无法读取该文件"));
+                match read_text(&pb) {
+                    Ok(md) => {
+                        let mut s = st.borrow_mut();
+                        s.file = Some(pb.clone());
+                        s.dirty = false;
+                        set_title(wv, &s);
+                        drop(s);
+                        reply(wv, "load", json!({ "markdown": md, "file": pb.to_string_lossy() }));
+                    }
+                    Err(_) => { reply(wv, "toast", json!("无法读取该文件")); }
                 }
             }
         }
@@ -458,7 +860,7 @@ fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bo
                 .add_filter("Markdown", &["md", "markdown", "txt"])
                 .pick_file()
             {
-                if let Ok(md) = std::fs::read_to_string(&p) {
+                if let Ok(md) = read_text(&p) {
                     let mut s = st.borrow_mut();
                     s.file = Some(p.clone());
                     s.dirty = false;
@@ -492,6 +894,32 @@ fn handle_message(wv: &WebView, raw: &str, st: &Rc<RefCell<State>>, selftest: bo
                 if w.is_finite() && (100.0..=1000.0).contains(&w) {
                     save_setting("sidebarWidth", json!(w.round()));
                 }
+            }
+        }
+        "checkUpdate" => {
+            spawn_update_check(proxy.clone(), false);
+        }
+        "startUpdate" => {
+            {
+                let mut s = st.borrow_mut();
+                if s.updating { return; }
+                let url = data.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if url.is_empty() {
+                    reply(wv, "updateError", json!("更新信息不完整，无法下载"));
+                    return;
+                }
+                let name = data.get("name").and_then(|x| x.as_str()).unwrap_or("KMark-Update-Setup.exe").to_string();
+                let size = data.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+                let digest = data.get("digest").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                s.updating = true;
+                drop(s);
+                spawn_update_download(proxy.clone(), url, name, size, digest);
+            }
+        }
+        "openUrl" => {
+            let url = data.get("url").and_then(|x| x.as_str()).unwrap_or("");
+            if url.starts_with("https://") || url.starts_with("http://") {
+                let _ = shell_execute("open", url, None);
             }
         }
         "export" => {
@@ -602,5 +1030,40 @@ mod tests {
         assert_eq!(v["folder"].as_str().unwrap(), base.to_string_lossy());
         assert!(std::path::Path::new(v["folder"].as_str().unwrap()).is_dir());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn version_compare() {
+        assert!(is_newer_version("v1.1.0", "1.0.0"));
+        assert!(is_newer_version("1.10.0", "1.9.9"));
+        assert!(is_newer_version("2.0", "1.9.9"));
+        assert!(!is_newer_version("1.0.0", "1.0.0"));
+        assert!(!is_newer_version("v1.0.0", "1.0.0"));
+        assert!(!is_newer_version("1.0.0", "1.0.1"));
+        assert!(!is_newer_version("1.2.0-beta.1", "1.2.0"));
+    }
+
+    #[test]
+    fn release_json_parses_and_prefers_setup() {
+        let v = json!({
+            "tag_name": "v1.2.0",
+            "name": "KMark 1.2.0",
+            "body": "更新说明",
+            "html_url": "https://github.com/k1n9-s/KMark/releases/tag/v1.2.0",
+            "assets": [
+                { "name": "KMark-1.2.0-win-x64.zip", "size": 10, "browser_download_url": "https://example.com/a.zip" },
+                { "name": "KMark-1.2.0-win-x64-Setup.exe", "size": 99, "browser_download_url": "https://example.com/setup.exe", "digest": "sha256:abc" }
+            ]
+        });
+        let info = parse_release(&v, "1.1.0").unwrap();
+        assert_eq!(info["version"], "1.2.0");
+        assert_eq!(info["hasUpdate"], true);
+        assert_eq!(info["asset"]["name"], "KMark-1.2.0-win-x64-Setup.exe");
+        assert_eq!(info["asset"]["size"], 99);
+        assert_eq!(info["asset"]["digest"], "sha256:abc");
+        let same = parse_release(&json!({ "tag_name": "1.1.0", "assets": [] }), "1.1.0").unwrap();
+        assert_eq!(same["hasUpdate"], false);
+        assert!(same["asset"].is_null());
+        assert!(parse_release(&json!({ "message": "Not Found" }), "1.1.0").is_err());
     }
 }

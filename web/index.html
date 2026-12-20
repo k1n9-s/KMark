@@ -170,6 +170,55 @@ button,input{font-family:inherit}
 #toolbar #dirty-dot{color:var(--accent); font-size:9px; opacity:0; flex:0 0 auto; text-shadow:0 0 8px var(--accent); transition:opacity .15s}
 #toolbar #dirty-dot.on{opacity:1}
 
+/* ============ 在线更新 ============ */
+#update-pill{
+  margin:0 10px 0 12px; flex:0 0 auto; display:inline-flex; align-items:center; gap:6px;
+  background:var(--accent-soft); color:var(--accent); border:1px solid var(--accent-line);
+  border-radius:999px; padding:3px 11px 3px 9px; font-size:12px; line-height:1.5; cursor:pointer;
+  font-family:inherit; white-space:nowrap; transition:background .12s, filter .12s;
+}
+#update-pill[hidden]{display:none}
+#update-pill:hover{background:var(--accent-ring); filter:brightness(1.05)}
+#update-pill .up-dot{width:6px; height:6px; border-radius:50%; background:linear-gradient(135deg,var(--accent),var(--accent-2)); box-shadow:0 0 8px var(--accent)}
+#info-dialog .up-head{display:flex; align-items:center; gap:12px; margin:2px 0 10px}
+#info-dialog .up-badge{
+  width:42px; height:42px; flex:0 0 42px; border-radius:13px; display:flex; align-items:center; justify-content:center;
+  background:linear-gradient(135deg, var(--accent-soft), transparent); border:1px solid var(--accent-line);
+  color:var(--accent); font-size:19px; line-height:1;
+}
+#info-dialog .up-badge.spin{animation:km-spin 1.1s linear infinite}
+@keyframes km-spin{to{transform:rotate(360deg)}}
+#info-dialog .up-title{font-size:16px; font-weight:700; color:var(--heading); line-height:1.35}
+#info-dialog .up-sub{font-size:12px; color:var(--weak); margin-top:2px}
+#info-dialog .up-notes{
+  margin:10px 0 12px; padding:11px 13px; max-height:190px; overflow:auto; white-space:pre-wrap; word-break:break-word;
+  background:var(--input-bg); border:1px solid var(--border); border-radius:12px;
+  color:var(--text); font-size:12.5px; line-height:1.75;
+}
+#info-dialog .up-p{color:var(--weak); font-size:12.5px; line-height:1.75; margin:6px 0}
+#info-dialog .up-asset{
+  display:flex; align-items:center; justify-content:space-between; gap:10px; margin:8px 0 2px;
+  padding:8px 12px; border:1px dashed var(--border-strong); border-radius:10px; font-size:12px; color:var(--weak);
+}
+#info-dialog .up-asset b{color:var(--text); font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+#info-dialog .up-bar{height:8px; border-radius:999px; background:var(--track); overflow:hidden; margin:14px 0 8px; border:1px solid var(--border)}
+#info-dialog .up-bar-fill{height:100%; width:0%; border-radius:999px; background:linear-gradient(90deg,var(--accent),var(--accent-2)); transition:width .18s ease}
+#info-dialog .up-bar.indet .up-bar-fill{width:38%; animation:km-indet 1.2s ease-in-out infinite}
+@keyframes km-indet{0%{transform:translateX(-110%)} 100%{transform:translateX(300%)}}
+#info-dialog .up-actions{display:flex; justify-content:flex-end; gap:8px; margin-top:16px}
+#info-dialog .up-btn{
+  background:transparent; color:var(--text); border:1px solid var(--border);
+  border-radius:9px; padding:6px 16px; cursor:pointer; font-size:13px; font-family:inherit;
+  transition:background .12s, border-color .12s, filter .12s;
+}
+#info-dialog .up-btn:hover{background:var(--hover); border-color:var(--border-strong)}
+#info-dialog .up-btn.primary{
+  background:linear-gradient(135deg, var(--accent), var(--accent-2)); border-color:transparent;
+  color:var(--accent-ink); font-weight:600; box-shadow:0 6px 16px var(--accent-ring);
+}
+#info-dialog .up-btn.primary:hover{filter:brightness(1.06)}
+#info-dialog .up-btn:disabled{opacity:.45; cursor:default}
+
 /* ============ 信息对话框（快捷键一览 / 关于） ============ */
 #info-dialog{
   position:fixed; inset:0; background:var(--overlay);
@@ -591,6 +640,7 @@ body.col-resizing *{cursor:col-resize!important}
 <body>
 <div id="toolbar">
   <div id="menubar" role="menubar" aria-label="主菜单"></div>
+  <button id="update-pill" type="button" title="发现新版本，点击查看更新" hidden><span class="up-dot"></span>发现新版本 <span id="update-pill-ver"></span></button>
   <div class="doc-status"><span id="doc-name">未命名</span><span id="dirty-dot" title="有未保存的修改">●</span></div>
 </div>
 <div id="findbar">

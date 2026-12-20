@@ -36,11 +36,12 @@ KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它�
 
 **文档与界面**
 
-- 文件：新建 / 打开 / 保存 / 另存为（原生对话框）；「打开文件夹」后侧栏树形列出所有 Markdown 文件并可筛选
+- 文件：新建 / 打开 / 保存 / 另存为（原生对话框）；支持双击关联的 `.md` / 命令行传参打开，已运行时再打开新文件会在当前窗口直接切换；「打开文件夹」后侧栏树形列出所有 Markdown 文件并可筛选（子目录默认折叠，只展开当前文件所在路径）
 - 大纲面板：按 H1–H6 列出标题，点击跳转；侧栏宽度可拖动调整并记忆
 - 查找栏：输入即高亮，上一个 / 下一个循环跳转并显示 `1/N`
 - 导出 HTML（自带排版样式）与导出 PDF（WebView2 `PrintToPdf`，A4 纵向，代码块/表格不跨页）
 - 深色 / 浅色主题切换；自动保存草稿（停顿约 1.5 秒写入 `%APPDATA%\KMark\draft.md`）
+- 在线更新：启动静默检查 + 「帮助 → 检查更新…」，发现新版后顶栏提示；下载官方安装包并校验大小与 SHA-256，自动提权安装并重启
 - 单实例运行；WebView2 初始化异常时自动重建缓存重试并写入 `%APPDATA%\KMark\startup.log`
 
 ## 下载与安装
@@ -49,8 +50,8 @@ KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它�
 
 | 文件 | 说明 |
 |---|---|
-| `KMark-1.0.0-win-x64-Setup.exe` | Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：默认装到 `C:\Program Files\KMark`，创建快捷方式，登记到「设置 → 应用」，缺失 WebView2 时引导安装 |
-| `KMark-1.0.0-win-x64.zip` | 绿色版压缩包：解压后双击 `KMark.exe` 即可运行，无需安装 |
+| `KMark-1.1.0-win-x64-Setup.exe` | Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：默认装到 `C:\Program Files\KMark`，创建快捷方式，登记 `.md` / `.markdown` 的「打开方式」，登记到「设置 → 应用」，缺失 WebView2 时引导安装 |
+| `KMark-1.1.0-win-x64.zip` | 绿色版压缩包：解压后双击 `KMark.exe` 即可运行，无需安装 |
 | `KMark-CodeSign.cer` / `安装证书.bat` | KMark 自签名代码签名证书及一键导入脚本（可减少 SmartScreen 提示） |
 
 **系统要求**：Windows 10 / 11 x64，系统需有 Microsoft Edge WebView2 运行时（Windows 11 及较新的 Windows 10 已自带）。
@@ -98,13 +99,13 @@ cargo build --release
 bash installer/build-inno.sh
 ```
 
-输出为 `installer/out/KMark-1.0.0-win-x64-Setup.exe`。脚本只打包本地已构建的 `target/release/kmark.exe`，不会自动编译或签名（签名需自备证书与 `signtool`）。
+输出为 `installer/out/KMark-1.1.0-win-x64-Setup.exe`。脚本只打包本地已构建的 `target/release/kmark.exe`，不会自动编译或签名（签名需自备证书与 `signtool`）。
 
 ## 项目结构
 
 ```
 KMark/
-├─ src/main.rs            Rust 宿主：窗口、WebView2、单实例、文件对话框、PDF 导出、草稿与设置
+├─ src/main.rs            Rust 宿主：窗口、WebView2、单实例与文件转交、文件对话框、PDF 导出、在线更新、草稿与设置
 ├─ web/
 │  ├─ index.html          编辑器页面与样式
 │  └─ app.js              Markdown ⇄ HTML 转换、所见即所得输入规则、代码高亮、表格、菜单等
@@ -126,7 +127,8 @@ KMark/
 | 路径 | 内容 |
 |---|---|
 | `%APPDATA%\KMark\draft.md` | 自动保存的草稿 |
-| `%APPDATA%\KMark\settings.json` | 上次打开的文件夹、侧栏宽度、主题等设置 |
+| `%APPDATA%\KMark\settings.json` | 上次打开的文件夹、侧栏宽度、主题等设置（`updateApi` 可覆盖更新源） |
+| `%APPDATA%\KMark\updates\` | 在线更新下载的安装包 |
 | `%APPDATA%\KMark\webview-data\` | WebView2 缓存（异常时会自动重建） |
 | `%APPDATA%\KMark\startup.log` | 启动异常日志 |
 

@@ -18,6 +18,7 @@
   let dirty = false;
   let toastTimer = null;
   let currentFile = '';
+  let appVersion = '1.1.0';
   let isComposing = false;
 
   // 代码区把空白也按原样渲染（pre 默认会丢行尾空格；pre-wrap 可自动折行）
@@ -177,6 +178,22 @@
         break;
       case 'runSelfTest':
         setTimeout(runSelfTest, 50);
+        break;
+      case 'appVersion':
+        appVersion = (msg.data && msg.data.version) || appVersion;
+        break;
+      case 'updateResult':
+        handleUpdateResult(msg.data || {});
+        break;
+      case 'updateProgress':
+        handleUpdateProgress(msg.data || {});
+        break;
+      case 'updateLaunching':
+        updateState = 'launching';
+        renderUpdateDialog();
+        break;
+      case 'updateError':
+        handleUpdateError(msg.data || '');
         break;
     }
   });
@@ -964,6 +981,7 @@
     buildOutline();
     clearDirty();
     if (typeof highlightCurrentFile === 'function') highlightCurrentFile();
+    if (typeof revealActiveFile === 'function') revealActiveFile();
     if (typeof syncDocStatus === 'function') syncDocStatus();
     if (typeof resetUndo === 'function') resetUndo();
   }
@@ -2166,8 +2184,26 @@
   let folderFiles = [];
   let currentRel = '';
   let lastFolderDir = '';
+  // 目录展开状态（键为相对路径，如 "sub" / "sub/deep"）：
+  // 未记录的目录走默认规则——只展开当前文件所在的各级父目录，其余子目录一律折叠
+  let dirOpenState = new Map();
+  let folderQuery = '';
 
   function escapeText(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  // 路径归一化：统一分隔符、折叠重复斜杠、转小写（兼容 "C:////a////b"、"C:/a//b" 等写法）
+  function normPathLower(p) { return String(p || '').replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase(); }
+
+  // 当前打开的文件在清单中的相对路径（取最长匹配，避免 b.md 与 sub/b.md 混淆）
+  function activeRelPath() {
+    const cur = normPathLower(currentFile);
+    if (!cur) return '';
+    let hit = '';
+    folderFiles.forEach(function (f) {
+      const rel = normPathLower(f.rel);
+      if (rel && cur.length > rel.length && cur.endsWith('/' + rel) && rel.length > hit.length) hit = rel;
+    });
+    return hit;
+  }
 
   // 把扁平文件清单（带相对路径）渲染成树：同一目录下的文件归到一个文件夹节点
   function renderFolderTree() {
@@ -2179,8 +2215,18 @@
       folderListEl.appendChild(empty);
       return;
     }
+    const q = folderQuery.trim().toLowerCase();
+    const rows = folderFiles.filter(function (f) { return !q || String(f.rel || '').toLowerCase().indexOf(q) !== -1; });
+    if (!rows.length) {
+      const empty = document.createElement('div');
+      empty.className = 'folder-empty';
+      empty.textContent = '没有匹配的文件';
+      folderListEl.appendChild(empty);
+      highlightCurrentFile();
+      return;
+    }
     const root = { dirs: {}, files: [] };
-    folderFiles.forEach(function (f) {
+    rows.forEach(function (f) {
       const parts = String(f.rel || '').split(/[\\/]/);
       const base = parts.pop();
       let cur = root;
@@ -2190,21 +2236,38 @@
       }
       cur.files.push({ name: base, path: f.path, abs: f.path, rel: f.rel });
     });
-    function buildNode(node, depth, container) {
+    const activeRel = activeRelPath();
+    function buildNode(node, depth, container, prefix) {
       Object.keys(node.dirs).sort(function (a, b) { return a.localeCompare(b, 'zh-CN'); }).forEach(function (d) {
+        const relPath = prefix ? prefix + '/' + d : d;
+        const defaultOpen = !!activeRel && activeRel.indexOf(relPath + '/') === 0;
+        // 筛选时临时展开全部目录，让命中项可见
+        const open = q ? true : (dirOpenState.has(relPath) ? dirOpenState.get(relPath) : defaultOpen);
         const wrap = document.createElement('div');
         wrap.className = 'folder-group';
+        wrap.dataset.dir = relPath;
         const head = document.createElement('div');
         head.className = 'folder-dir';
+        head.dataset.dir = relPath;
         head.style.paddingLeft = (8 + depth * 12) + 'px';
-        head.innerHTML = '<span class="folder-arrow">▾</span><span class="folder-dir-name">' + escapeText(d) + '</span>';
+        head.setAttribute('role', 'button');
+        head.setAttribute('tabindex', '0');
+        head.setAttribute('aria-expanded', open ? 'true' : 'false');
+        head.innerHTML = '<span class="folder-arrow">' + (open ? '▾' : '▸') + '</span><span class="folder-dir-name">' + escapeText(d) + '</span>';
         const kids = document.createElement('div');
         kids.className = 'folder-dir-kids';
-        buildNode(node.dirs[d], depth + 1, kids);
-        head.onclick = function () {
-          const closed = kids.style.display === 'none';
-          kids.style.display = closed ? '' : 'none';
-          head.querySelector('.folder-arrow').textContent = closed ? '▾' : '▸';
+        if (!open) kids.style.display = 'none';
+        buildNode(node.dirs[d], depth + 1, kids, relPath);
+        function toggle() {
+          const nowOpen = kids.style.display === 'none';
+          kids.style.display = nowOpen ? '' : 'none';
+          head.querySelector('.folder-arrow').textContent = nowOpen ? '▾' : '▸';
+          head.setAttribute('aria-expanded', nowOpen ? 'true' : 'false');
+          dirOpenState.set(relPath, nowOpen);
+        }
+        head.onclick = toggle;
+        head.onkeydown = function (e) {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); toggle(); }
         };
         wrap.appendChild(head);
         wrap.appendChild(kids);
@@ -2217,8 +2280,6 @@
         item.dataset.rel = f.rel || '';
         item.title = f.abs || f.rel || '';
         item.style.paddingLeft = (8 + depth * 12) + 'px';
-        const idx = (f.rel || '').lastIndexOf('/');
-        const sub = idx > 0 ? (f.rel || '').slice(0, idx) : '';
         item.innerHTML = '<span class="folder-file-icon"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
           '<path d="M9 1.8H4.4A1.4 1.4 0 0 0 3 3.2v9.6a1.4 1.4 0 0 0 1.4 1.4h7.2a1.4 1.4 0 0 0 1.4-1.4V5.6z"/>' +
           '<path d="M9 1.8v3.8h4"/><path d="M5.4 9.2h5.2M5.4 11.4h3.4"/></svg></span>' +
@@ -2227,16 +2288,31 @@
         container.appendChild(item);
       });
     }
-    buildNode(root, 0, folderListEl);
+    buildNode(root, 0, folderListEl, '');
     highlightCurrentFile();
   }
 
   function highlightCurrentFile() {
-    const cur = String(currentFile || '').replace(/\\/g, '/').toLowerCase();
+    const cur = normPathLower(currentFile);
     Array.from(folderListEl.querySelectorAll('.folder-file')).forEach(function (el) {
       const rel = String(el.dataset.rel || '').toLowerCase();
       el.classList.toggle('active', !!cur && !!rel && cur.endsWith('/' + rel));
     });
+  }
+
+  // 当前文件藏在折叠的子目录里时，只把它的各级父目录展开（其余目录保持折叠）
+  function revealActiveFile() {
+    const el = folderListEl.querySelector('.folder-file.active');
+    if (!el || el.offsetParent !== null) return;
+    const rel = activeRelPath();
+    if (!rel) return;
+    const parts = rel.split('/'); parts.pop();
+    let changed = false, prefix = '';
+    parts.forEach(function (seg) {
+      prefix = prefix ? prefix + '/' + seg : seg;
+      if (dirOpenState.get(prefix) !== true) { dirOpenState.set(prefix, true); changed = true; }
+    });
+    if (changed) renderFolderTree();
   }
 
   function openFolderFile(f) {
@@ -2253,6 +2329,9 @@
     folderNameEl.textContent = dir ? String(dir).split(/[\\/]/).filter(Boolean).pop() || dir : '文件夹';
     folderNameEl.title = dir;
     folderCountEl.textContent = folderFiles.length + ' 个文件';
+    // 重新打开文件夹 / 刷新清单时重置展开状态：子目录默认折叠
+    dirOpenState = new Map();
+    folderQuery = '';
     folderFilterEl.value = '';
     renderFolderTree();
     // 侧栏自动切到「文件」页
@@ -2263,15 +2342,8 @@
   }
 
   folderFilterEl.addEventListener('input', function () {
-    const q = folderFilterEl.value.trim().toLowerCase();
-    Array.from(folderListEl.querySelectorAll('.folder-file')).forEach(function (el) {
-      const hit = !q || (el.dataset.rel || '').toLowerCase().indexOf(q) !== -1;
-      el.style.display = hit ? '' : 'none';
-    });
-    Array.from(folderListEl.querySelectorAll('.folder-group')).forEach(function (g) {
-      const any = !!g.querySelector('.folder-file:not([style*="display: none"])');
-      g.style.display = any ? '' : 'none';
-    });
+    folderQuery = folderFilterEl.value;
+    renderFolderTree();
   });
 
   // 侧栏标签页切换
@@ -2798,16 +2870,174 @@
   function showAbout() {
     showInfoDialog('关于 KMark',
       '<div class="about-head"><span class="about-logo" aria-hidden="true">' + LOGO_SVG + '</span>' +
-      '<div><div class="about-name">KMark 1.0.0</div>' +
+      '<div><div class="about-name">KMark ' + escapeText(appVersion) + '</div>' +
       '<div class="about-sub">所见即所得 Markdown 编辑器</div></div></div>' +
       '<div class="about-p">用 Rust + WebView2 打造的所见即所得 Markdown 编辑器：点哪改哪，看到的就是排版后的效果。</div>' +
       '<div class="about-meta">内核：Rust 1.99 · tao 0.31 · wry 0.46（WebView2）<br>' +
       '功能：实时语法转换 · 代码块语法高亮 · GFM 表格 · 文件夹清单 · 导出 HTML / PDF<br>' +
+      '在线更新：帮助 → 检查更新（下载并校验安装包后自动安装）<br>' +
       '数据目录：%APPDATA%\\KMark<br>' +
       '代码签名：自签名证书 CN=KMark（SHA256）</div>');
   }
   document.getElementById('info-close').onclick = closeInfoDialog;
   infoDialog.addEventListener('mousedown', function (e) { if (e.target === infoDialog) closeInfoDialog(); });
+
+  /* ---------- 在线更新：检查 / 下载进度 / 启动安装程序 ---------- */
+  const updatePill = document.getElementById('update-pill');
+  const updatePillVer = document.getElementById('update-pill-ver');
+  let updateInfo = null;
+  let updateState = 'idle';
+  let updateManual = false;
+  let updateErrorMsg = '';
+  let updateProgressInfo = { received: 0, total: 0 };
+
+  function formatBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1024 / 1024).toFixed(2) + ' MB';
+  }
+  function formatDate(s) {
+    if (!s) return '';
+    const d = new Date(s);
+    if (isNaN(d.getTime())) return '';
+    const p = function (x) { return (x < 10 ? '0' : '') + x; };
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  }
+  function setUpdatePill(info) {
+    if (!info || !info.hasUpdate) { updatePill.hidden = true; return; }
+    updatePillVer.textContent = 'v' + info.version;
+    updatePill.hidden = false;
+  }
+  updatePill.addEventListener('click', function () {
+    if (!updateInfo || !updateInfo.hasUpdate) return;
+    updateManual = true;
+    updateState = 'available';
+    renderUpdateDialog();
+  });
+  function cmdCheckUpdate() {
+    updateManual = true;
+    updateErrorMsg = '';
+    updateState = 'checking';
+    renderUpdateDialog();
+    bridge('checkUpdate', {});
+  }
+  function handleUpdateResult(data) {
+    if (data.error) {
+      if (data.silent) return; // 启动时的静默检查失败不打扰用户
+      updateErrorMsg = data.error;
+      updateState = 'error';
+      renderUpdateDialog();
+      return;
+    }
+    updateInfo = data;
+    setUpdatePill(data);
+    if (!updateManual) return; // 静默检查：有新版本只亮出顶栏提示条
+    updateState = data.hasUpdate ? 'available' : 'latest';
+    renderUpdateDialog();
+  }
+  function startUpdateDownload() {
+    if (!updateInfo || !updateInfo.asset || !updateInfo.asset.url) return;
+    updateProgressInfo = { received: 0, total: Number(updateInfo.asset.size) || 0 };
+    updateState = 'downloading';
+    renderUpdateDialog();
+    bridge('startUpdate', {
+      url: updateInfo.asset.url,
+      name: updateInfo.asset.name || 'KMark-Update-Setup.exe',
+      size: Number(updateInfo.asset.size) || 0,
+      digest: updateInfo.asset.digest || ''
+    });
+  }
+  function paintUpdateProgress() {
+    const rec = Number(updateProgressInfo.received) || 0;
+    const total = Number(updateProgressInfo.total) || 0;
+    const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(rec / total * 100))) : 0;
+    const fill = document.getElementById('up-bar-fill');
+    const bar = document.getElementById('up-bar');
+    const txt = document.getElementById('up-progress-text');
+    if (bar) bar.classList.toggle('indet', !(total > 0));
+    if (fill) fill.style.width = pct + '%';
+    if (txt) txt.textContent = total > 0
+      ? '正在下载安装包… ' + pct + '%（' + formatBytes(rec) + ' / ' + formatBytes(total) + '）'
+      : '正在下载安装包… ' + formatBytes(rec);
+  }
+  function handleUpdateProgress(data) {
+    if (updateState !== 'downloading') return;
+    updateProgressInfo = {
+      received: Number(data.received) || 0,
+      total: Number(data.total) || updateProgressInfo.total || 0
+    };
+    paintUpdateProgress();
+  }
+  function handleUpdateError(msg) {
+    updateState = 'error';
+    updateErrorMsg = msg || '更新失败，请稍后重试';
+    renderUpdateDialog();
+  }
+  function updateHead(icon, iconCls, title, sub) {
+    return '<div class="up-head"><span class="up-badge ' + (iconCls || '') + '">' + icon + '</span>' +
+      '<div><div class="up-title">' + escapeText(title) + '</div>' +
+      (sub ? '<div class="up-sub">' + escapeText(sub) + '</div>' : '') + '</div></div>';
+  }
+  function renderUpdateDialog() {
+    const closeBtn = document.getElementById('info-close');
+    const cur = (updateInfo && updateInfo.current) ? updateInfo.current : appVersion;
+    let html = '';
+    if (closeBtn) closeBtn.style.visibility = '';
+    if (updateState === 'checking') {
+      html = updateHead('⟳', 'spin', '正在检查更新…', '当前版本 v' + cur) +
+        '<div class="up-p">正在连接更新服务器，请稍候。</div>';
+    } else if (updateState === 'latest') {
+      html = updateHead('✓', '', '当前已是最新版本', 'KMark v' + cur) +
+        '<div class="up-p">你正在使用的已经是最新正式版，无需更新。</div>' +
+        '<div class="up-actions"><button class="up-btn primary" id="up-close" type="button">好的</button></div>';
+    } else if (updateState === 'available' && updateInfo) {
+      const a = updateInfo.asset;
+      html = updateHead('↑', '', '发现新版本 v' + updateInfo.version,
+          '当前版本 v' + cur + (updateInfo.publishedAt ? ' · 发布于 ' + formatDate(updateInfo.publishedAt) : '')) +
+        (updateInfo.notes ? '<div class="up-notes">' + escapeText(updateInfo.notes) + '</div>' : '') +
+        (a ? '<div class="up-asset"><b>' + escapeText(a.name) + '</b><span>' + formatBytes(a.size) + '</span></div>'
+           : '<div class="up-p">该版本暂未提供 Windows 安装包，请前往发布页面查看。</div>') +
+        '<div class="up-actions">' +
+          '<button class="up-btn" id="up-later" type="button">稍后</button>' +
+          (a ? '<button class="up-btn primary" id="up-now" type="button">立即更新</button>' : '') +
+          ((!a && updateInfo.url) ? '<button class="up-btn primary" id="up-page" type="button">打开发布页面</button>' : '') +
+        '</div>';
+    } else if (updateState === 'downloading') {
+      if (closeBtn) closeBtn.style.visibility = 'hidden';
+      const total = Number(updateProgressInfo.total) || 0;
+      html = updateHead('↓', '', '正在下载更新…', 'KMark v' + (updateInfo ? updateInfo.version : '')) +
+        '<div class="up-bar' + (total > 0 ? '' : ' indet') + '" id="up-bar"><div class="up-bar-fill" id="up-bar-fill"></div></div>' +
+        '<div class="up-p" id="up-progress-text">正在下载安装包…</div>' +
+        '<div class="up-p">下载完成后会自动校验安装包并启动安装程序；KMark 会短暂关闭，安装完成后自动重新启动。</div>';
+    } else if (updateState === 'launching') {
+      if (closeBtn) closeBtn.style.visibility = 'hidden';
+      html = updateHead('✓', '', '安装包已就绪', '即将开始安装 KMark v' + (updateInfo ? updateInfo.version : '')) +
+        '<div class="up-p">正在启动安装程序。若 Windows 弹出管理员权限提示，请选择「是」。</div>' +
+        '<div class="up-p">安装完成后 KMark 会自动重新启动。</div>';
+    } else if (updateState === 'error') {
+      html = updateHead('!', '', '更新未完成', 'KMark v' + cur) +
+        '<div class="up-p">' + escapeText(updateErrorMsg || '更新失败，请稍后重试。') + '</div>' +
+        '<div class="up-actions">' +
+          '<button class="up-btn" id="up-close" type="button">关闭</button>' +
+          '<button class="up-btn primary" id="up-retry" type="button">重新检查</button>' +
+        '</div>';
+    }
+    showInfoDialog('软件更新', html);
+    const bind = function (id, fn) {
+      const el = document.getElementById(id);
+      if (el) el.onclick = fn;
+    };
+    bind('up-close', closeInfoDialog);
+    bind('up-later', closeInfoDialog);
+    bind('up-now', startUpdateDownload);
+    bind('up-retry', cmdCheckUpdate);
+    bind('up-page', function () {
+      if (updateInfo && updateInfo.url) bridge('openUrl', { url: updateInfo.url });
+      closeInfoDialog();
+    });
+    if (updateState === 'downloading') paintUpdateProgress();
+  }
 
   /* ---------- 撤销 / 重做：自建快照栈（原生 execCommand undo 会留下空壳格式元素） ---------- */
   const undoStack = [];
@@ -2991,6 +3221,8 @@
       ] }
     ] },
     { id: 'help', label: '帮助', items: [
+      { id: 'btn-check-update', label: '检查更新…', run: cmdCheckUpdate },
+      { sep: true },
       { label: '快捷键一览', run: showShortcuts },
       { sep: true },
       { label: '关于 KMark', run: showAbout }
@@ -3377,16 +3609,51 @@
       check('代码高亮: 不污染 Markdown 往返', getMarkdown() === hlMd, getMarkdown());
       const hlPy = highlightCode('def f():\n    return True', '');
       check('代码高亮: 语言留空自动识别 Python', hlPy.indexOf('tok-kw">def') !== -1 && hlPy.indexOf('tok-lit">True') !== -1);
-      // 18. 文件夹：清单树构建 + 当前文件高亮
+      // 18. 文件夹：清单树构建 + 当前文件高亮 + 子目录默认折叠
+      const demoFiles = [
+        { rel: 'a.md', path: 'C:\\demo\\a.md' },
+        { rel: 'sub/b.md', path: 'C:\\demo\\sub\\b.md' },
+        { rel: 'sub/deep/c.md', path: 'C:\\demo\\sub\\deep\\c.md' },
+        { rel: 'other/d.md', path: 'C:\\demo\\other\\d.md' }
+      ];
+      setFolderFiles({ dir: 'C:\\demo', files: demoFiles });
+      check('文件夹清单: 渲染文件与子目录', document.querySelectorAll('#folder-list .folder-file').length === 4 &&
+            document.querySelector('#folder-list .folder-dir-name') !== null);
+      const subHead = document.querySelector('#folder-list .folder-dir[data-dir="sub"]');
+      const subKids = subHead && subHead.parentElement.querySelector('.folder-dir-kids');
+      const deepHead = document.querySelector('#folder-list .folder-dir[data-dir="sub/deep"]');
+      check('文件夹清单: 子目录默认折叠', !!subHead && subHead.getAttribute('aria-expanded') === 'false' &&
+            subHead.querySelector('.folder-arrow').textContent === '▸' && !!subKids && subKids.style.display === 'none' &&
+            !!deepHead && deepHead.getAttribute('aria-expanded') === 'false');
+      setMarkdown('# A', 'C:\\demo\\a.md');
+      check('文件夹清单: 当前文件高亮', document.querySelectorAll('#folder-list .folder-file.active').length === 1 &&
+            document.querySelector('#folder-list .folder-file.active').dataset.rel === 'a.md');
+      setMarkdown('# B', 'C:\\demo\\sub\\b.md');
+      setFolderFiles({ dir: 'C:\\demo', files: demoFiles });
+      const subHead2 = document.querySelector('#folder-list .folder-dir[data-dir="sub"]');
+      const deepHead2 = document.querySelector('#folder-list .folder-dir[data-dir="sub/deep"]');
+      const otherHead2 = document.querySelector('#folder-list .folder-dir[data-dir="other"]');
+      check('文件夹清单: 只展开当前文件所在的父目录', !!subHead2 && subHead2.getAttribute('aria-expanded') === 'true' &&
+            !!deepHead2 && deepHead2.getAttribute('aria-expanded') === 'false' &&
+            !!otherHead2 && otherHead2.getAttribute('aria-expanded') === 'false' &&
+            subHead2.parentElement.querySelector('.folder-dir-kids').style.display !== 'none');
+      subHead2.click();
+      check('文件夹清单: 点击目录可折叠', subHead2.getAttribute('aria-expanded') === 'false' &&
+            subHead2.parentElement.querySelector('.folder-dir-kids').style.display === 'none');
+      subHead2.click();
+      check('文件夹清单: 再次点击恢复展开', subHead2.getAttribute('aria-expanded') === 'true' &&
+            subHead2.parentElement.querySelector('.folder-dir-kids').style.display === '');
+      const filterEl = document.getElementById('folder-filter');
+      filterEl.value = 'd.md'; filterEl.dispatchEvent(new Event('input', { bubbles: true }));
+      const otherFiltered = document.querySelector('#folder-list .folder-dir[data-dir="other"]');
+      check('文件夹清单: 筛选时自动展开命中目录', !!otherFiltered && otherFiltered.getAttribute('aria-expanded') === 'true' &&
+            document.querySelectorAll('#folder-list .folder-file').length === 1);
+      filterEl.value = ''; filterEl.dispatchEvent(new Event('input', { bubbles: true }));
       setFolderFiles({ dir: 'C:\\demo', files: [
         { rel: 'a.md', path: 'C:\\demo\\a.md' },
         { rel: 'sub/b.md', path: 'C:\\demo\\sub\\b.md' }
       ] });
-      check('文件夹清单: 渲染文件与子目录', document.querySelectorAll('#folder-list .folder-file').length === 2 &&
-            document.querySelector('#folder-list .folder-dir-name') !== null);
       setMarkdown('# A', 'C:\\demo\\a.md');
-      check('文件夹清单: 当前文件高亮', document.querySelectorAll('#folder-list .folder-file.active').length === 1 &&
-            document.querySelector('#folder-list .folder-file.active').dataset.rel === 'a.md');
       // 19. 侧栏分隔条：拖动改变宽度、夹取上下限、双击复位
       (function () {
         const rz = document.getElementById('sidebar-resizer');

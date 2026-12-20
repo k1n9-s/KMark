@@ -11,7 +11,7 @@
 ; 加载器以管理员令牌解包，不再出现该错误。
 
 #define AppName "KMark"
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 #define AppExe "KMark.exe"
 #define AppPublisher "KMark"
 #define AppId "{{1C9C4E19-1AFB-4F9D-8CD9-CD01D4A7DD4F}"
@@ -30,7 +30,7 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-VersionInfoVersion=1.0.0.0
+VersionInfoVersion=1.1.0.0
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} {#AppVersion} 安装程序
 VersionInfoProductName={#AppName}
@@ -40,7 +40,7 @@ DefaultDirName={autopf}\KMark
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 OutputDir={#OutDir}
-OutputBaseFilename=KMark-1.0.0-win-x64-Setup
+OutputBaseFilename=KMark-1.1.0-win-x64-Setup
 SetupIconFile=assets\kmark.ico
 WizardStyle=modern
 DisableWelcomePage=no
@@ -51,6 +51,8 @@ SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ShowLanguageDialog=no
+; 登记/移除文件关联后通知资源管理器刷新，无需重启即可在「打开方式」里看到 KMark
+ChangesAssociations=yes
 ; 静默安装 /VERYSILENT /SUPPRESSMSGBOXES /NORESTART  [/DIR="安装目录"]
 #ifdef TESTMODE
 Uninstallable=no
@@ -67,7 +69,7 @@ Name: "chs"; MessagesFile: "deps\inno\is\tools\Languages\ChineseSimplified.isl"
 WelcomeLabel1=欢迎安装 [name]
 WelcomeLabel2=KMark 是一款用 Rust + WebView2 打造的所见即所得 Markdown 编辑器：点哪改哪，看到的始终是渲染后的效果，单文件约 1 MB。%n%n安装程序会把 KMark 装到本机目录 C://Program Files\KMark，并创建桌面与开始菜单快捷方式、登记到「已安装的应用」里，随时可以卸载。%n%n点击「下一步」继续。
 FinishedHeadingLabel=KMark 安装完成
-FinishedLabel=KMark 1.0.0 已安装到：[name]%n%n个人数据（草稿、设置、WebView2 缓存）保存在 %APPDATA%\KMark，卸载时默认保留。%n%n点击「完成」关闭安装程序。
+FinishedLabel=KMark 1.1.0 已安装到：[name]%n%n个人数据（草稿、设置、WebView2 缓存与更新安装包）保存在 %APPDATA%\KMark，卸载时默认保留。%n%n现在可以在 .md 文件上右键 →「打开方式」选择 KMark 并设为默认，之后双击即可直接编辑。%n%n点击「完成」关闭安装程序。
 
 [CustomMessages]
 TaskGroup=附加任务：
@@ -103,8 +105,25 @@ Name: "{autoprograms}\KMark\使用说明"; Filename: "{app}\使用说明.txt"; T
 Name: "{autoprograms}\KMark\卸载 KMark"; Filename: "{uninstallexe}"; Tasks: startmenu
 #endif
 
+[Registry]
+; 文件关联（按当前用户登记）：注册 KMark 的 ProgID，并把 KMark 加入 .md / .markdown 的「打开方式」候选。
+; 不强行改写用户已有的默认程序（Windows 10/11 的默认应用由用户在「打开方式 → 始终」里选定）。
+Root: HKCU; Subkey: "Software\Classes\KMark.md"; ValueType: string; ValueName: ""; ValueData: "KMark Markdown 文档"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\KMark.md\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\KMark.exe,0"
+Root: HKCU; Subkey: "Software\Classes\KMark.md\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\KMark.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\.md\OpenWithProgids"; ValueType: string; ValueName: "KMark.md"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.markdown\OpenWithProgids"; ValueType: string; ValueName: "KMark.md"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\KMark\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "KMark"
+Root: HKCU; Subkey: "Software\KMark\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "KMark 所见即所得 Markdown 编辑器"
+Root: HKCU; Subkey: "Software\KMark\Capabilities\FileAssociations"; ValueType: string; ValueName: ".md"; ValueData: "KMark.md"
+Root: HKCU; Subkey: "Software\KMark\Capabilities\FileAssociations"; ValueType: string; ValueName: ".markdown"; ValueData: "KMark.md"
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "KMark"; ValueData: "Software\KMark\Capabilities"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\KMark"; Flags: uninsdeletekey
+
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchText}"; Flags: nowait postinstall skipifsilent
+; 在线更新：无界面静默安装时由新版 KMark 带上 /RELAUNCH=1，装完后自动拉起新版本
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: ShouldRelaunch
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
@@ -146,6 +165,12 @@ begin
          or QueryPv(HKLM64, 'SOFTWARE\Microsoft\EdgeUpdate')
          or QueryPv(HKCU32, 'Software\Microsoft\EdgeUpdate')
          or QueryPv(HKCU64, 'Software\Microsoft\EdgeUpdate');
+end;
+
+{ 在线更新自动重启：安装程序带 /RELAUNCH=1 参数（仅静默更新时由 KMark 传入） }
+function ShouldRelaunch(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
 function InitializeSetup(): Boolean;
