@@ -25,10 +25,11 @@ Edge 运行时，无需单独安装）。编辑器是 contenteditable 富文本�
    和设置复制到新目录，原有内容不丢。
 
 【安装程序（Setup）】
-KMark-1.4.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：
+KMark-1.4.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包，外加 KMark 安装外壳，带 KMark 数字签名）：
 1. 在「文件资源管理器」里双击运行，会先弹一次管理员确认（UAC），点「是」后进入向导。
-   （安装包启动时即以管理员身份解包，避免在临时目录受限的电脑上出现「无法创建
-   目录 …\Temp\is-*.tmp，错误 5: 拒绝访问」。）
+   （外壳启动时会启用「还原 / 备份」特权，把内嵌的安装程序释放到 %LOCALAPPDATA%\KMark\Setup
+   再以相同参数运行，安装结束后自动清理；这样在临时目录受限的电脑上也不会出现
+   「无法创建目录 …\Temp\is-*.tmp，错误 5: 拒绝访问」。）
 2. 默认安装位置：C:\Program Files\KMark，一般不用改。
 3. 「选择附加任务」页可勾选创建桌面 / 开始菜单快捷方式，以及「同时安装 KMark 自签名证书」：
    勾选后会把随附证书导入本机受信任的根证书颁发机构与受信任的发布者，减少 SmartScreen 提示；
@@ -44,8 +45,8 @@ KMark-1.4.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
 7. 静默安装（批量部署，请在管理员命令行中运行）：
    KMark-1.4.0-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="安装目录"]
    静默卸载："C:\Program Files\KMark\Uninstall.exe" /VERYSILENT /SUPPRESSMSGBOXES
-8. 如果安装程序仍报临时目录相关错误（例如「安装程序无法创建目录 …\Temp\is-*.tmp」），
-   可以直接使用绿色版：把 KMark.exe 复制到任意文件夹双击即可运行，功能与安装版完全相同。
+8. 如果安全软件拦截导致弹出「无法释放安装程序」之类的提示，可暂时关闭安全软件后重试，
+   或直接使用绿色版：把 KMark.exe 复制到任意文件夹双击即可运行，功能与安装版完全相同。
 
 【关联 .md 文件（双击打开）】
 · 在任意 .md / .markdown 文件上右键 →「打开方式」→ 选择 KMark，

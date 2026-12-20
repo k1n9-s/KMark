@@ -3,6 +3,8 @@
 /installer/deps/
 /installer/out/
 /installer/stage/
+/installer/wrapper/target/
+/installer/wrapper/payload/
 
 # 日志与调试符号
 *.log

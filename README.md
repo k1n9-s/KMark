@@ -103,7 +103,17 @@ cargo build --release
 bash installer/build-inno.sh
 ```
 
-输出为 `installer/out/KMark-1.4.0-win-x64-Setup.exe`。脚本只打包本地已构建的 `target/release/kmark.exe`，不会自动编译或签名（签名需自备证书与 `signtool`）。
+输出为 `installer/out/KMark-1.4.0-win-x64-Setup.exe`（Inno Setup 内层安装程序）。脚本只打包本地已构建的 `target/release/kmark.exe`，不会自动编译或签名（签名需自备证书与 `signtool`）。
+
+4. 用 `signtool` 签名内层安装程序后，再包一层外壳（`installer/wrapper`，Rust 小工程，需 Rust 工具链）：
+
+```bash
+bash installer/build-wrapper.sh
+```
+
+外壳会把已签名的内层安装程序内嵌进自身（内层副本保留在 `installer/out/core/`），输出覆盖 `installer/out/KMark-1.4.0-win-x64-Setup.exe`，**交付前需再次对输出的外壳签名**。
+
+> 为什么需要外壳：Inno Setup 7 的外层加载器（SetupLdr）启动时要在 `%TEMP%` 下创建「受保护临时目录」`is-XXXXXXXXXX.tmp`，这要求进程令牌里的 `SeRestorePrivilege` / `SeBackupPrivilege` 处于**已启用**状态；普通双击启动的进程（无论是否经过 UAC 提权）这两个特权默认都是禁用的，会直接报「安装程序无法创建目录 …is-*.tmp。错误 5: 拒绝访问。」并退出。外壳以管理员清单启动，显式启用这些特权后把内嵌的内层安装程序释放到 `%LOCALAPPDATA%\KMark\Setup`（失败时依次尝试 `%APPDATA%\KMark\Setup`、安装包同目录、`%TEMP%\KMarkSetup`），原样透传命令行参数（如在线更新用的 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1`）、等待其结束、清理临时文件并返回退出码。设置环境变量 `KMARK_SETUP_TRACE=<日志文件路径>` 可让外壳输出诊断日志。
 
 ## 项目结构
 
@@ -117,7 +127,9 @@ KMark/
 ├─ assets/                icon（.ico/.png）、.rc 版本资源、32×32 窗口图标像素
 ├─ installer/
 │  ├─ KMark.iss           Inno Setup 安装脚本
-│  ├─ build-inno.sh       打包脚本
+│  ├─ build-inno.sh       打包脚本（生成内层安装程序）
+│  ├─ build-wrapper.sh    外壳打包脚本（把已签名的内层安装程序内嵌进外壳）
+│  ├─ wrapper/            安装程序外壳（Rust：启用还原/备份特权 → 释放内层安装程序 → 透传参数运行并清理）
 │  ├─ KMark-CodeSign.cer  自签名证书（公钥）
 │  ├─ 安装证书.bat         将证书导入受信任根 / 受信任发布者
 │  └─ assets/             安装向导位图与图标

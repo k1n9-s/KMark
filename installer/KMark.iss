@@ -3,12 +3,19 @@
 ; 设计：整机安装到 {autopf}\KMark（Program Files），启动即请求管理员权限（UAC 一次）；
 ;       自签名证书导入作为可选任务（安装程序已是管理员，勾选后直接导入受信任根 + 受信任发布者）；
 ;       系统缺少 WebView2 运行时则自动静默安装随包附带的微软官方引导程序。
-; 为什么必须"启动即提权"：Inno Setup 的外层加载器（SetupLdr）在显示界面之前，必须先以当前令牌
-; 在 %TEMP% 下创建受保护临时目录 is-XXXXXXXXXX.tmp 并把真正的安装程序解包进去。若以普通（未提升）
-; 权限启动，在启用了安全加固 / 受保护临时目录策略的机器上创建该目录会直接失败，报
-; 「安装程序无法创建目录 ...\Temp\is-*.tmp。错误 5: 拒绝访问。」（此前的 NSIS 版也因同样原因报
-; NSIS Error: Error writing temporary file）。改为 PrivilegesRequired=admin 后 UAC 在最前面弹，
-; 加载器以管理员令牌解包，不再出现该错误。
+;
+; 【重要】本脚本编译出的 Setup 不能直接交付给用户双击，必须再经 installer/wrapper 包一层外壳：
+;   Inno Setup 7 的外层加载器（SetupLdr）启动时会在 %TEMP% 下创建「受保护临时目录」is-XXXXXXXXXX.tmp
+;   （属主设为 Administrators、仅授予当前用户只读执行权限），再把安装主体解包进去运行。
+;   创建这种目录要求进程令牌里的 SeRestorePrivilege / SeBackupPrivilege 处于「已启用」状态；
+;   而无论是否经过 UAC 提权，普通双击启动的进程这两个特权默认都是「已禁用」的，
+;   于是 SetupLdr 直接报「安装程序无法创建目录 ...\Temp\is-*.tmp。错误 5: 拒绝访问。」并退出，
+;   用户看到的就是「安装程序无法运行」。UseSetupLdr=no 也绕不开（Setup 主体同样要创建该目录）。
+;   解决办法见 installer/wrapper：外壳以管理员清单启动，显式启用还原/备份/取得所有权特权，
+;   把内嵌的、已签名的本脚本产物释放到 %LOCALAPPDATA%\KMark\Setup 后原样透传参数启动并等待结束，
+;   最后清理临时文件并返回退出码。交付的 KMark-*-Setup.exe 是外壳，本脚本产物只是它的内嵌载荷。
+;   构建顺序：bash installer/build-inno.sh → 签名 out\KMark-*-Setup.exe → 复制到 wrapper\payload\
+;             → 在 installer\wrapper 下 cargo build --release → 签名外壳 → 交付。
 
 #define AppName "KMark"
 #define AppVersion "1.4.0"
@@ -77,8 +84,6 @@ TaskDesktop=创建桌面快捷方式(&D)
 TaskStartMenu=创建开始菜单快捷方式(&S)
 TaskCert=同时安装 KMark 自签名证书（推荐，减少 SmartScreen 提示）(&C)
 LaunchText=立即运行 KMark
-MsgKMarkRunning=检测到 KMark 正在运行。安装前需要先关闭它（未保存的修改会自动保存在草稿里）。%n%n是否现在关闭 KMark 并继续安装？
-MsgUninstallRunning=检测到 KMark 正在运行。卸载前需要先关闭它（未保存的修改会自动保存在草稿里）。%n%n是否现在关闭 KMark 并继续卸载？
 MsgKMarkCloseFail=无法关闭正在运行的 KMark。%n%n请手动关闭 KMark 窗口后，再重新运行本程序。
 MsgCertSkipped=KMark 自签名证书没有导入成功（可能被安全软件拦截）。%n%n程序已正常安装，不影响使用；如需减少 SmartScreen 提示，可稍后到安装目录右键「安装证书.bat」，以管理员身份运行。
 MsgCertDone=KMark 自签名证书已导入本机受信任的根证书颁发机构与受信任的发布者。
@@ -144,20 +149,29 @@ begin
   Result := (ResultCode = 0);
 end;
 
-{ 关闭正在运行的 KMark：先发关闭消息让它正常收尾，1 秒后仍未退出再强制结束（草稿已自动保存） }
-procedure KillKMark();
+{ 静默关闭正在运行的 KMark：先发关闭消息让它正常收尾，之后仍未退出再强制结束（草稿每 1.5 秒自动保存）。
+  返回 True 表示已没有 KMark 在运行。整个流程不弹任何对话框。 }
+function CloseRunningKMark(): Boolean;
 var
   ResultCode: Integer;
+  I: Integer;
 begin
-  Exec(ExpandConstant('{cmd}'), '/C taskkill /IM KMark.exe >nul 2>&1',
-       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(1000);
-  if IsKMarkRunning() then
+  for I := 1 to 4 do
   begin
-    Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM KMark.exe >nul 2>&1',
-         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(800);
+    if not IsKMarkRunning() then
+    begin
+      Result := True;
+      Exit;
+    end;
+    if I = 1 then
+      Exec(ExpandConstant('{cmd}'), '/C taskkill /IM KMark.exe >nul 2>&1',
+           '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+    else
+      Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM KMark.exe >nul 2>&1',
+           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(900);
   end;
+  Result := not IsKMarkRunning();
 end;
 
 function QueryPv(const Root: Integer; const SubKey: String): Boolean;
@@ -184,66 +198,16 @@ end;
 
 function InitializeSetup(): Boolean;
 begin
+  { 启动阶段不弹任何询问框：先让安装界面正常出现，真正开始复制文件前再静默关闭正在运行的 KMark。
+    这样即使有旧版本在运行，用户双击后看到的也是正常的安装向导，而不是一个突兀的弹窗或「没反应」。 }
   Result := True;
-  while IsKMarkRunning() do
-  begin
-    if WizardSilent() then
-    begin
-      KillKMark();
-      if IsKMarkRunning() then
-      begin
-        Result := False;
-        Exit;
-      end;
-    end
-    else if MsgBox(ExpandConstant('{cm:MsgKMarkRunning}'), mbConfirmation, MB_YESNO) = IDYES then
-    begin
-      KillKMark();
-      if IsKMarkRunning() then
-      begin
-        MsgBox(ExpandConstant('{cm:MsgKMarkCloseFail}'), mbError, MB_OK);
-        Result := False;
-        Exit;
-      end;
-    end
-    else
-    begin
-      Result := False;
-      Exit;
-    end;
-  end;
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  Result := True;
-  while IsKMarkRunning() do
-  begin
-    if UninstallSilent() then
-    begin
-      KillKMark();
-      if IsKMarkRunning() then
-      begin
-        Result := False;
-        Exit;
-      end;
-    end
-    else if MsgBox(ExpandConstant('{cm:MsgUninstallRunning}'), mbConfirmation, MB_YESNO) = IDYES then
-    begin
-      KillKMark();
-      if IsKMarkRunning() then
-      begin
-        MsgBox(ExpandConstant('{cm:MsgKMarkCloseFail}'), mbError, MB_OK);
-        Result := False;
-        Exit;
-      end;
-    end
-    else
-    begin
-      Result := False;
-      Exit;
-    end;
-  end;
+  Result := CloseRunningKMark();
+  if not Result then
+    MsgBox(ExpandConstant('{cm:MsgKMarkCloseFail}'), mbError, MB_OK);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -252,6 +216,12 @@ var
   ExePath: String;
 begin
   Result := '';
+  { 开始安装前静默关闭正在运行的 KMark（含绿色版）；关不掉就把原因显示在向导里 }
+  if IsKMarkRunning() and (not CloseRunningKMark()) then
+  begin
+    Result := ExpandConstant('{cm:MsgKMarkCloseFail}');
+    Exit;
+  end;
   if not HasWebView2() then
   begin
     ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');
@@ -279,7 +249,7 @@ begin
       CertPath := ExpandConstant('{app}\KMark-CodeSign.cer');
       if FileExists(CertPath) then
       begin
-        CmdPath := ExpandConstant('{tmp}\kmark-cert.cmd');
+        CmdPath := ExpandConstant('{app}\kmark-cert.cmd');
         Script := '@echo off' + #13#10
           + 'certutil -addstore -f Root "' + CertPath + '" >nul 2>&1' + #13#10
           + 'certutil -addstore -f TrustedPublisher "' + CertPath + '" >nul 2>&1' + #13#10;
