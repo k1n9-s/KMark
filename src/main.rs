@@ -423,6 +423,136 @@ fn embed_attachments_in_html(html: &str, doc: Option<&Path>) -> String {
     out
 }
 
+/* ============================================================
+ * 系统剪贴板：附件的复制 / 剪切 / 粘贴
+ * 复制附件时把 attachments/ 里的真实文件以 CF_HDROP 放进剪贴板，同时附上卡片的
+ * Markdown 文本：既能粘回 KMark（跨文档时自动把附件带进新文档的 attachments/），
+ * 也能直接粘到资源管理器、聊天窗口等接受文件的地方。
+ * ============================================================ */
+const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 写系统剪贴板：files 以 CF_HDROP 放入（可在资源管理器粘贴为文件），text 以 CF_UNICODETEXT 放入
+fn clipboard_write(files: &[PathBuf], text: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, POINT};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+    use windows::Win32::UI::Shell::DROPFILES;
+    let err = |what: &str, e: windows::core::Error| format!("{}：{}", what, e);
+    unsafe {
+        OpenClipboard(None).map_err(|e| err("无法打开剪贴板", e))?;
+        let result = (|| -> Result<(), String> {
+            EmptyClipboard().map_err(|e| err("无法清空剪贴板", e))?;
+            if !files.is_empty() {
+                // DROPFILES 结构 + 以双 NUL 结尾的 UTF-16 路径列表
+                // 资源管理器只认反斜杠路径：统一成 Windows 原生分隔符
+                let mut list: Vec<u16> = Vec::new();
+                for p in files {
+                    let native = p.to_string_lossy().replace('/', "\\");
+                    list.extend(native.encode_utf16());
+                    list.push(0);
+                }
+                list.push(0);
+                let header = std::mem::size_of::<DROPFILES>();
+                let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, header + list.len() * 2)
+                    .map_err(|e| err("剪贴板内存分配失败", e))?;
+                let base = GlobalLock(h) as *mut u8;
+                if base.is_null() { let _ = GlobalFree(h); return Err("剪贴板内存锁定失败".to_string()); }
+                let df = DROPFILES { pFiles: header as u32, pt: POINT { x: 0, y: 0 }, fNC: BOOL(0), fWide: BOOL(1) };
+                std::ptr::write_unaligned(base as *mut DROPFILES, df);
+                std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, base.add(header), list.len() * 2);
+                let _ = GlobalUnlock(h);
+                if SetClipboardData(CF_HDROP, HANDLE(h.0)).is_err() {
+                    // 写入失败时内存所有权仍归本进程
+                    let _ = GlobalFree(h);
+                    return Err("写入剪贴板文件列表失败".to_string());
+                }
+            }
+            if !text.is_empty() {
+                let wide = wide_null(text);
+                let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, wide.len() * 2)
+                    .map_err(|e| err("剪贴板内存分配失败", e))?;
+                let base = GlobalLock(h) as *mut u8;
+                if base.is_null() { let _ = GlobalFree(h); return Err("剪贴板内存锁定失败".to_string()); }
+                std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, base, wide.len() * 2);
+                let _ = GlobalUnlock(h);
+                if SetClipboardData(CF_UNICODETEXT, HANDLE(h.0)).is_err() {
+                    let _ = GlobalFree(h);
+                    return Err("写入剪贴板文本失败".to_string());
+                }
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// 读剪贴板里的文件路径（CF_HDROP）：资源管理器复制的文件，或本程序复制的附件
+fn clipboard_paths() -> Vec<PathBuf> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    let mut out = Vec::new();
+    unsafe {
+        if OpenClipboard(None).is_err() { return out; }
+        if let Ok(h) = GetClipboardData(CF_HDROP) {
+            let drop = HDROP(h.0);
+            let count = DragQueryFileW(drop, 0xFFFF_FFFF, None);
+            for i in 0..count {
+                let len = DragQueryFileW(drop, i, None) as usize;
+                if len == 0 { continue; }
+                let mut buf = vec![0u16; len + 1];
+                let got = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                if got > 0 { out.push(PathBuf::from(String::from_utf16_lossy(&buf[..got]))); }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+    out
+}
+
+/// 读剪贴板里的纯文本（CF_UNICODETEXT）
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    unsafe {
+        if OpenClipboard(None).is_err() { return None; }
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
+            let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 8 * 1024 * 1024 && *ptr.add(len) != 0 { len += 1; }
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)));
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// 把剪贴板里的文件挂载进当前文档：图片按图片插入，其余按附件挂载。返回是否处理了文件
+fn paste_clipboard_files(wv: &WebView, doc: Option<&Path>) -> bool {
+    let paths: Vec<PathBuf> = clipboard_paths().into_iter().filter(|p| p.is_file()).collect();
+    if paths.is_empty() { return false; }
+    match doc {
+        Some(d) => {
+            for p in &paths {
+                if is_image_ext(p) { reply_picked_image(wv, p, Some(d)); }
+                else { reply_picked_attachment(wv, p, Some(d)); }
+            }
+        }
+        None => { reply(wv, "pickedAttachment", json!({ "ok": false, "error": "请先保存文档，再挂载附件" })); }
+    }
+    true
+}
+
 /// 从命令行参数里取要打开的文件：双击关联的 .md / "打开方式" / 拖到 exe 上都会把路径作为首个参数传入
 fn startup_file_arg() -> Option<PathBuf> {
     for raw in std::env::args_os().skip(1) {
@@ -1471,6 +1601,52 @@ fn handle_message(
                     }
                 }
                 Err(msg) => { reply(wv, "toast", json!(msg)); }
+            }
+        }
+        "copyAttachment" => {
+            // 复制/剪切选中附件：真实文件（CF_HDROP）+ 卡片 Markdown 文本一起进剪贴板
+            let src = data.get("src").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let md = data.get("md").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let cut = data.get("op").and_then(|x| x.as_str()).unwrap_or("copy") == "cut";
+            let file = data.get("file").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let doc: Option<PathBuf> = if file.is_empty() { st.borrow().file.clone() } else { Some(PathBuf::from(file)) };
+            let target = resolve_image_path(&src, doc.as_deref()).ok().filter(|p| p.is_file());
+            match target {
+                Some(p) => match clipboard_write(&[p], &md) {
+                    Ok(()) => { reply(wv, "attachmentCopied", json!({ "ok": true, "cut": cut })); }
+                    Err(msg) => { reply(wv, "attachmentCopied", json!({ "ok": false, "error": msg })); }
+                },
+                None => { reply(wv, "attachmentCopied", json!({ "ok": false, "error": "找不到附件文件，无法复制" })); }
+            }
+        }
+        "pasteFiles" | "pasteText" => {
+            // 粘贴：剪贴板里是文件（资源管理器复制的文件 / 本程序复制的附件）就挂载，否则回传纯文本
+            let file = data.get("file").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let doc: Option<PathBuf> = if file.is_empty() { st.borrow().file.clone() } else { Some(PathBuf::from(file)) };
+            if !paste_clipboard_files(wv, doc.as_deref()) && action == "pasteText" {
+                if let Some(t) = clipboard_text() {
+                    if !t.is_empty() { reply(wv, "pasteText", json!(t)); }
+                }
+            }
+        }
+        "pasteAttachment" => {
+            // 粘贴以 Markdown 文本形式复制的附件卡片：优先取剪贴板里的真实文件（本程序复制附件时带 CF_HDROP），
+            // 否则按当前文档目录解析 src；都找不到就回退为普通文本粘贴
+            let md = data.get("md").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let src = data.get("src").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let file = data.get("file").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let doc: Option<PathBuf> = if file.is_empty() { st.borrow().file.clone() } else { Some(PathBuf::from(file)) };
+            let want = percent_decode_path(src.rsplit('/').next().unwrap_or(""));
+            let from_clip = clipboard_paths().into_iter().find(|p| p.is_file() &&
+                p.file_name().map(|n| n.to_string_lossy() == want.as_str()).unwrap_or(false));
+            let source = from_clip.or_else(|| resolve_image_path(&src, doc.as_deref()).ok().filter(|p| p.is_file()));
+            match (source, doc.as_deref()) {
+                (Some(s), Some(d)) => match stage_attachment(&s, Some(d)) {
+                    Ok((rel, name, size)) => { reply(wv, "pickedAttachment", json!({ "ok": true, "src": rel, "name": name, "size": size })); }
+                    Err(msg) => { reply(wv, "pasteAttachment", json!({ "ok": false, "text": md, "error": msg })); }
+                },
+                (_, None) => { reply(wv, "pasteAttachment", json!({ "ok": false, "text": md, "error": "请先保存文档，再挂载附件" })); }
+                (None, _) => { reply(wv, "pasteAttachment", json!({ "ok": false, "text": md })); }
             }
         }
         "openImageViewer" => {

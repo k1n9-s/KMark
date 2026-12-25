@@ -184,6 +184,12 @@
       case 'pickedAttachment':
         if (typeof handlePickedAttachment === 'function') handlePickedAttachment(msg.data || {});
         break;
+      case 'attachmentCopied':
+        if (typeof handleAttachmentCopied === 'function') handleAttachmentCopied(msg.data || {});
+        break;
+      case 'pasteAttachment':
+        if (typeof handlePasteAttachmentReply === 'function') handlePasteAttachmentReply(msg.data || {});
+        break;
       case 'toast':
         toast(msg.data || '');
         break;
@@ -1439,6 +1445,76 @@
     bridge('saveAttachment', { src: card.getAttribute('data-attach-src') || '', file: currentFile || '' });
   }
 
+  /* ---------- 附件的复制 / 剪切 / 粘贴 ----------
+   * 复制：宿主把附件真实文件（CF_HDROP）连同卡片 Markdown 一起写入系统剪贴板，
+   *       粘到资源管理器 / 聊天窗口就是原文件，粘回 KMark 仍是附件卡片。
+   * 粘贴：同一文档内直接复用 attachments/ 里的文件；粘到其它文档时由宿主把文件复制进
+   *       新文档的 attachments/（跨文档不丢附件）。也支持粘贴资源管理器里复制的文件。
+   */
+  const ATTACH_MD_RE = /^\[📎\s*([^\]\n]+)\]\(([^)\n]+?)(?:\s+"([^"\n]*)")?\)$/;
+  function parseAttachMd(text) {
+    const s = String(text == null ? '' : text).replace(/\r\n?/g, '\n').trim();
+    if (!s || s.indexOf('\n') !== -1) return null;
+    const m = ATTACH_MD_RE.exec(s);
+    if (!m) return null;
+    return { md: s, name: m[1], src: m[2], size: m[3] || '' };
+  }
+  function attachMdOf(el) {
+    return el.getAttribute('data-md-text') || ('[📎 ' + (el.getAttribute('data-attach-name') || '') + '](' + (el.getAttribute('data-attach-src') || '') + ')');
+  }
+  let cutAttachPending = null;
+  function copySelectedAttach(op) {
+    const el = selectedAttach;
+    if (!el || !el.isConnected) return false;
+    if (op === 'cut') cutAttachPending = el;
+    bridge('copyAttachment', {
+      src: el.getAttribute('data-attach-src') || '', md: attachMdOf(el),
+      op: op === 'cut' ? 'cut' : 'copy', file: currentFile || ''
+    });
+    return true;
+  }
+  function handleAttachmentCopied(data) {
+    if (!data || !data.ok) {
+      cutAttachPending = null;
+      if (data && data.error) toast(data.error);
+      return;
+    }
+    if (data.cut) {
+      const el = cutAttachPending;
+      cutAttachPending = null;
+      if (el && el.isConnected) { selectAttach(el); removeSelectedAttach(); }
+      toast('已剪切附件');
+    } else {
+      toast('已复制附件，可粘贴到其它文档或资源管理器');
+    }
+  }
+  // 宿主回执：附件卡片按 Markdown 文本粘贴时，找不到文件就原样按文本粘贴
+  function handlePasteAttachmentReply(data) {
+    if (!data) return;
+    if (data.ok) { handlePickedAttachment(data); return; }
+    if (data.error) toast(data.error);
+    if (typeof data.text === 'string' && data.text) insertPlainPastedText(data.text);
+  }
+  // 粘贴分流：剪贴板是文件 → 宿主按路径挂载；是附件卡片 Markdown → 宿主带入附件后生成卡片；其余按纯文本
+  function routePastedContent(hasFiles, text) {
+    if (preOfSelection() || cellOfSelection().cell) { insertPlainPastedText(text || ''); return 'text'; }
+    if (hasFiles) { bridge('pasteFiles', { file: currentFile || '' }); return 'files'; }
+    const att = parseAttachMd(text);
+    if (att) { bridge('pasteAttachment', { md: att.md, src: att.src, file: currentFile || '' }); return 'attach'; }
+    insertPlainPastedText(text || '');
+    return 'text';
+  }
+  function insertPlainPastedText(text) {
+    if (preOfSelection()) { insertInCode(text); markDirty(); return; }
+    const ci = cellOfSelection();
+    if (ci.cell) {
+      document.execCommand('insertText', false, text.replace(/\r?\n/g, ' '));
+      markDirty();
+      return;
+    }
+    document.execCommand('insertText', false, text);
+  }
+
   /* ---------- 图片选中与拖动调整显示大小 ----------
    * 点击图片选中，浮出 8 个手柄（四角 + 四边）：拖动按原始宽高比等比缩放，不拉伸变形。
    * 宽度记在 img 的 data-md-width 上；保存时写成 HTML <img ... width="400">（标准 Markdown 没有尺寸语法），
@@ -2669,32 +2745,28 @@
     markDirty();
   });
 
-  // 粘贴：表格单元格粘贴纯文本（去掉换行，避免破坏表格结构）；
-  // 代码区按纯文本模型插入；普通区交给浏览器插入纯文本
+  // 粘贴：剪贴板里是文件（资源管理器复制的文件 / KMark 复制的附件）→ 交给宿主挂载为附件/图片；
+  // 是附件卡片的 Markdown → 由宿主带入附件文件后生成卡片；其余按纯文本粘贴
+  // （表格单元格内粘贴纯文本时去掉换行，避免破坏表格结构；代码区按纯文本模型插入）
   editor.addEventListener('paste', function (e) {
     e.preventDefault();
-    const text = (e.clipboardData || window.clipboardData).getData('text/plain');
-    if (preOfSelection()) {
-      insertInCode(text);
-      markDirty();
-      return;
-    }
-    const ci = cellOfSelection();
-    if (ci.cell) {
-      document.execCommand('insertText', false, text.replace(/\r?\n/g, ' '));
-      markDirty();
-      return;
-    }
-    document.execCommand('insertText', false, text);
+    const cd = e.clipboardData || window.clipboardData;
+    const files = cd && cd.files ? cd.files : null;
+    const text = cd ? (cd.getData('text/plain') || '') : '';
+    routePastedContent(!!(files && files.length > 0), text);
   });
 
   /* ============================================================
    * 第七部分：表格编辑
    * ============================================================ */
   // 把 data-kmark-cols / rows 里记下的尺寸应用到表格（未调整过的表格保持自适应）
+  // root 既可以是文档根（加载时批量应用），也可以是表格自身（拖拽中实时生效）
   function applyTableSizes(root) {
     if (!root || !root.querySelectorAll) return;
-    root.querySelectorAll('table[data-kmark-cols],table[data-kmark-rows],table[data-kmark-width]').forEach(function (table) {
+    const tables = [];
+    if (root.matches && root.matches('table[data-kmark-cols],table[data-kmark-rows],table[data-kmark-width]')) tables.push(root);
+    root.querySelectorAll('table[data-kmark-cols],table[data-kmark-rows],table[data-kmark-width]').forEach(function (t) { tables.push(t); });
+    tables.forEach(function (table) {
       const sz = tableSizeOf(table);
       const trs = Array.from(table.querySelectorAll('tr'));
       if (sz.cols.length) {
@@ -3017,20 +3089,33 @@
     table.classList.add('table-selected');
     syncTableTools();
   }
-  // 首次拖拽时把当前实际列宽/行高固化下来，避免切换布局时跳动
+  // 首次拖拽时把当前实际列宽/行高固化下来，避免切换布局时跳动。
+  // 布局尚未稳定（窗口刚恢复、字体未排完）时单元格测出来的宽度会明显偏小，
+  // 这里用表格实际总宽 / 总高做一次比例校验，避免把表格固化成错误的窄表。
   function ensureTableMeasured(table) {
+    const rect = table.getBoundingClientRect();
     if (!table.getAttribute('data-kmark-cols')) {
       const first = table.querySelector('tr');
       if (first) {
-        const cols = Array.from(first.children).map(cell =>
+        let cols = Array.from(first.children).map(cell =>
           clampSize(cell.getBoundingClientRect().width, TBL_COL_MIN, TBL_MAX));
+        const sum = cols.reduce((a, b) => a + b, 0);
+        if (rect.width > 0 && sum > 0 && Math.abs(sum - rect.width) > Math.max(12, rect.width * 0.08)) {
+          const k = rect.width / sum;
+          cols = cols.map(w => clampSize(w * k, TBL_COL_MIN, TBL_MAX));
+        }
         table.setAttribute('data-kmark-cols', cols.join(','));
         table.setAttribute('data-kmark-width', String(cols.reduce((a, b) => a + b, 0)));
       }
     }
     if (!table.getAttribute('data-kmark-rows')) {
-      const rows = Array.from(table.querySelectorAll('tr')).map(tr =>
+      let rows = Array.from(table.querySelectorAll('tr')).map(tr =>
         clampSize(tr.getBoundingClientRect().height, TBL_ROW_MIN, TBL_MAX));
+      const sum = rows.reduce((a, b) => a + b, 0);
+      if (rect.height > 0 && sum > 0 && Math.abs(sum - rect.height) > Math.max(12, rect.height * 0.1)) {
+        const k = rect.height / sum;
+        rows = rows.map(h => clampSize(h * k, TBL_ROW_MIN, TBL_MAX));
+      }
       if (rows.length) table.setAttribute('data-kmark-rows', rows.join(','));
     }
     applyTableSizes(table);
@@ -3164,11 +3249,10 @@
       e.preventDefault();
       if (e.stopPropagation) e.stopPropagation();
       selectTable(table);
-      ensureTableMeasured(table);
-      const sz = tableSizeOf(table);
       const h = handleSel && tableTools ? tableTools.querySelector(handleSel) : null;
+      // 尺寸延迟到第一次真正移动（>2px）时再固化：只是点一下手柄不会改动表格尺寸
       tableDrag = {
-        kind: kind, x: e.clientX, y: e.clientY, cols: sz.cols, rows: sz.rows, handle: h,
+        kind: kind, x: e.clientX, y: e.clientY, cols: null, rows: null, handle: h,
         col: col, row: row
       };
       if (h) {
@@ -3195,7 +3279,7 @@
       const table = cell.closest('table');
       if (!table) return;
       const cr = cell.getBoundingClientRect();
-      const edge = 8;
+      const edge = 12;
       const nearRight = Math.abs(e.clientX - cr.right) <= edge;
       const nearBottom = Math.abs(e.clientY - cr.bottom) <= edge;
       if (!nearRight && !nearBottom) return;
@@ -3207,20 +3291,47 @@
       const sel = kind === 'col' ? '.tt-col[data-col="' + col + '"]' : '.tt-row[data-row="' + row + '"]';
       startTableDrag(e, table, kind, col, row, sel);
     });
+    let hoverEdgeCell = null, hoverEdgeKind = '';
+    function clearEdgeHover() {
+      if (hoverEdgeCell) {
+        hoverEdgeCell.classList.remove('edge-col-hover', 'edge-row-hover');
+        hoverEdgeCell = null; hoverEdgeKind = '';
+      }
+    }
     editor.addEventListener('mousemove', function (e) {
-      if (tableDrag || !e.target || !e.target.closest) return;
+      if (tableDrag) return;
+      if (!e.target || !e.target.closest) { editor.style.cursor = ''; clearEdgeHover(); return; }
       const cell = e.target.closest('td,th');
-      if (!cell) { if (editor.style.cursor) editor.style.cursor = ''; return; }
+      if (!cell) { editor.style.cursor = ''; clearEdgeHover(); return; }
       const cr = cell.getBoundingClientRect();
-      const nearRight = Math.abs(e.clientX - cr.right) <= 8;
-      const nearBottom = Math.abs(e.clientY - cr.bottom) <= 8;
+      const nearRight = Math.abs(e.clientX - cr.right) <= 12;
+      const nearBottom = Math.abs(e.clientY - cr.bottom) <= 12;
       editor.style.cursor = nearRight ? 'col-resize' : (nearBottom ? 'row-resize' : '');
+      const kind = nearRight ? 'col' : (nearBottom ? 'row' : '');
+      if (hoverEdgeCell !== cell || hoverEdgeKind !== kind) {
+        clearEdgeHover();
+        if (kind) {
+          cell.classList.add(kind === 'col' ? 'edge-col-hover' : 'edge-row-hover');
+          hoverEdgeCell = cell; hoverEdgeKind = kind;
+        }
+      }
     });
+    editor.addEventListener('mouseleave', function () { editor.style.cursor = ''; clearEdgeHover(); });
     window.addEventListener('pointermove', function (e) {
       if (!tableDrag || !selectedTable || !selectedTable.isConnected) return;
       const dx = e.clientX - tableDrag.x, dy = e.clientY - tableDrag.y;
+      if (!tableDrag.cols) {
+        if (Math.abs(dx) <= 2 && Math.abs(dy) <= 2) return;
+        ensureTableMeasured(selectedTable);
+        const sz0 = tableSizeOf(selectedTable);
+        tableDrag.cols = sz0.cols;
+        tableDrag.rows = sz0.rows;
+      }
       if (tableDrag.kind === 'col') writeTableSizes(selectedTable, computeTableColDrag(tableDrag, dx), null);
-      else if (tableDrag.kind === 'row') writeTableSizes(selectedTable, null, computeTableRowDrag(tableDrag, dy));
+      else if (tableDrag.kind === 'row') {
+        if (!tableDrag.rows || !tableDrag.rows.length) return;
+        writeTableSizes(selectedTable, null, computeTableRowDrag(tableDrag, dy));
+      }
       else if (tableDrag.kind === 'br') writeTableSizes(selectedTable, computeTableWidthDrag(tableDrag, dx), null);
     });
     function endDrag() {
@@ -3228,6 +3339,7 @@
       if (tableDrag.handle) tableDrag.handle.classList.remove('tt-dragging');
       tableDrag = null;
       editor.style.cursor = '';
+      clearEdgeHover();
       document.body.classList.remove('table-col-resizing', 'table-row-resizing', 'table-size-resizing');
       syncTableTools();
     }
@@ -3561,6 +3673,12 @@
     const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA');
     // 输入框内只保留撤销/重做交给原生
     if (typing) return;
+    // 选中附件卡片时：Ctrl+C 复制附件文件（连同 Markdown），Ctrl+X 剪切
+    if ((k === 'c' || k === 'x') && !e.shiftKey && !e.altKey && selectedAttachCollapsed()) {
+      e.preventDefault();
+      copySelectedAttach(k === 'x' ? 'cut' : 'copy');
+      return;
+    }
     if (k === 'a' && !e.shiftKey && !e.altKey) {
       const menuOpen = document.getElementById('table-menu');
       if (menuOpen && menuOpen.classList.contains('on')) return;
@@ -3887,13 +4005,20 @@
   }
 
   // 剪贴板：剪切/复制/删除直接操作 Range，粘贴统一交给页面已有粘贴逻辑（纯文本）
+  // 选中的是附件卡片时，复制/剪切改为把附件文件本身写入系统剪贴板
+  // 卡片处于选中态即代表用户点的是附件（点正文会取消选中），复制/剪切都作用于附件本身
+  function selectedAttachCollapsed() {
+    return !!(selectedAttach && selectedAttach.isConnected);
+  }
   function cmdCut() {
+    if (selectedAttachCollapsed()) { copySelectedAttach('cut'); return; }
     const range = rangeOfSelection();
     if (!range || range.collapsed) return;
     cmdCopy();
     cmdDeleteSelection();
   }
   function cmdCopy() {
+    if (selectedAttachCollapsed()) { copySelectedAttach('copy'); return; }
     const sel = window.getSelection();
     if (!sel || !sel.rangeCount || sel.isCollapsed) return;
     try {
@@ -3921,18 +4046,15 @@
   }
   function cmdPaste() {
     editor.focus();
-    bridge('pasteText');
+    bridge('pasteText', { file: currentFile || '' });
   }
+  // 菜单「粘贴」的回传：宿主已把剪贴板里的文件挂载（pickedImage / pickedAttachment），没文件时才回传文本
   function insertPastedText(text) {
     if (typeof text !== 'string' || text === '') return;
-    if (preOfSelection()) { insertInCode(text); markDirty(); return; }
-    const ci = cellOfSelection();
-    if (ci.cell) {
-      document.execCommand('insertText', false, text.replace(/\r?\n/g, ' '));
-      markDirty();
-      return;
-    }
-    document.execCommand('insertText', false, text);
+    if (preOfSelection() || cellOfSelection().cell) { insertPlainPastedText(text); return; }
+    const att = parseAttachMd(text);
+    if (att) { bridge('pasteAttachment', { md: att.md, src: att.src, file: currentFile || '' }); return; }
+    insertPlainPastedText(text);
   }
   function syncDocStatus() {
     const el = document.getElementById('doc-name');
@@ -4811,6 +4933,68 @@
       window.__kmarkIpcSpy = null;
       deselectAttach();
       check('附件导出: 卡片保留下载属性', /class="ac-btn ac-open"[^>]*download=/.test(buildStandaloneHtml()));
+
+      // 5e-2. 附件的复制 / 剪切 / 粘贴：卡片文本解析、Ctrl+C/X 走 IPC、剪贴板文件挂载与回退
+      const aParsed = parseAttachMd(attMd);
+      check('附件粘贴: 识别卡片 Markdown 的路径、文件名与大小', !!aParsed &&
+            aParsed.src === 'attachments/项目报告.pdf' && aParsed.name === '项目报告.pdf' && aParsed.size === '1.2 KB');
+      check('附件粘贴: 普通文本/普通链接不当作附件',
+        parseAttachMd('见 [📎 报告.pdf](attachments/报告.pdf)') === null && parseAttachMd('[链接](https://example.com)') === null);
+      const ag2 = [];
+      window.__kmarkIpcSpy = function (a, d) { ag2.push({ action: a, data: d }); };
+      editor.innerHTML = attHtml;
+      const acSel = window.getSelection();
+      const acRange = document.createRange(); acRange.selectNodeContents(editor); acRange.collapse(true);
+      acSel.removeAllRanges(); acSel.addRange(acRange);
+      selectAttach(editor.querySelector('.attach-card'));
+      document.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'c', ctrlKey: true }));
+      check('附件复制: Ctrl+C 把附件文件与 Markdown 交给宿主', ag2.length === 1 && ag2[0].action === 'copyAttachment' &&
+            ag2[0].data.op === 'copy' && ag2[0].data.src === 'attachments/项目报告.pdf' && ag2[0].data.md === attMd, JSON.stringify(ag2));
+      handleAttachmentCopied({ ok: true, cut: false });
+      check('附件复制: 复制成功后卡片保留', editor.querySelector('.attach-card') !== null);
+      ag2.length = 0;
+      cmdCopy();
+      check('附件复制: 菜单「复制」同样复制附件', ag2.length === 1 && ag2[0].action === 'copyAttachment' && ag2[0].data.op === 'copy');
+      ag2.length = 0;
+      document.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'x', ctrlKey: true }));
+      check('附件剪切: Ctrl+X 请求宿主以剪切方式复制', ag2.length === 1 && ag2[0].action === 'copyAttachment' && ag2[0].data.op === 'cut');
+      handleAttachmentCopied({ ok: true, cut: true });
+      check('附件剪切: 宿主确认后移除原卡片', editor.querySelector('.attach-card') === null && !selectedAttach);
+      // 粘贴分流：剪贴板是文件 → pasteFiles；是卡片 Markdown → pasteAttachment；其余按纯文本
+      function caretAtEditorEnd() {
+        const r = document.createRange(); r.selectNodeContents(editor); r.collapse(false);
+        const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+      }
+      ag2.length = 0;
+      editor.innerHTML = '<p>正文</p>'; caretAtEditorEnd();
+      const routeFiles = routePastedContent(true, '');
+      check('附件粘贴: 剪贴板里是文件时交给宿主按路径挂载', routeFiles === 'files' && ag2.length === 1 && ag2[0].action === 'pasteFiles');
+      ag2.length = 0;
+      const routeAtt = routePastedContent(false, attMd);
+      check('附件粘贴: 是卡片 Markdown 时请求宿主带入附件文件', routeAtt === 'attach' && ag2.length === 1 &&
+            ag2[0].action === 'pasteAttachment' && ag2[0].data.src === 'attachments/项目报告.pdf' && ag2[0].data.md === attMd);
+      handlePasteAttachmentReply({ ok: true, src: 'attachments/项目报告.pdf', name: '项目报告.pdf', size: 1229 });
+      check('附件粘贴: 宿主回传后插入新的附件卡片', editor.querySelector('.attach-card[data-attach-src="attachments/项目报告.pdf"]') !== null &&
+            getMarkdown().indexOf('[📎 项目报告.pdf](attachments/项目报告.pdf "1.2 KB")') !== -1, getMarkdown());
+      // 宿主找不到附件文件时回退为普通文本粘贴
+      editor.innerHTML = '<p>正文</p>'; caretAtEditorEnd();
+      const missingMd = '[📎 不存在.bin](attachments/不存在.bin "1 B")';
+      handlePasteAttachmentReply({ ok: false, text: missingMd });
+      check('附件粘贴: 找不到文件时原样按纯文本粘贴', editor.textContent.indexOf('[📎 不存在.bin]') !== -1, editor.innerHTML);
+      // 菜单「粘贴」回传的文本同样识别附件卡片
+      ag2.length = 0;
+      editor.innerHTML = '<p>正文</p>'; caretAtEditorEnd();
+      insertPastedText(attMd);
+      check('附件粘贴: 菜单「粘贴」回传的卡片文本同样走附件通道', ag2.length === 1 && ag2[0].action === 'pasteAttachment');
+      ag2.length = 0;
+      insertPastedText('普通文字');
+      check('附件粘贴: 普通文本仍按纯文本插入', ag2.length === 0 && editor.textContent.indexOf('普通文字') !== -1, editor.innerHTML);
+      ag2.length = 0;
+      handleAttachmentCopied({ ok: false, error: '找不到附件文件，无法复制' });
+      check('附件复制: 宿主报错时仅提示不移除卡片', ag2.length === 0 && editor.textContent.indexOf('普通文字') !== -1);
+      window.__kmarkIpcSpy = null;
+      deselectAttach();
+      editor.innerHTML = '<p><br></p>';
 
       // 5f. 表格拖拽调整大小：尺寸注释解析、往返、列/行/表宽计算与手柄
       const sizedTblMd = '<!-- kmark-table: cols=140,220,180; rows=36,32; width=540 -->\n\n| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |';

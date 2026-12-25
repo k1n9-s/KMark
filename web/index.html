@@ -17,7 +17,7 @@
   /* 画布 / 面板 / 纸面 */
   --bg:#080e14; --panel:#0c141d; --paper:#111a24;
   --text:#d7e3ee; --heading:#f1f7fd; --weak:#8296a9; --faint:#5a6d80;
-  --border:#1c2836; --border-strong:#2b3c4f;
+  --border:#1c2836; --border-strong:#2b3c4f; --grid-line:#30495e;
   --hover:rgba(124,204,255,.08); --hover-strong:rgba(124,204,255,.14);
   --track:#0a121a; --tab-active:#182737; --input-bg:#09121b; --chip-bg:rgba(124,204,255,.055);
   --kbd-bg:rgba(124,204,255,.08);
@@ -57,7 +57,7 @@
 html[data-theme="light"]{
   --bg:#e7eef5; --panel:#f2f6fa; --paper:#ffffff;
   --text:#243444; --heading:#0f1e2c; --weak:#5f7387; --faint:#8b9bad;
-  --border:#d9e3ed; --border-strong:#bfd0df;
+  --border:#d9e3ed; --border-strong:#bfd0df; --grid-line:#bfd0df;
   --hover:rgba(12,130,190,.08); --hover-strong:rgba(12,130,190,.13);
   --track:#e2eaf2; --tab-active:#ffffff; --input-bg:#edf3f8; --chip-bg:rgba(255,255,255,.72);
   --kbd-bg:#edf3f8;
@@ -523,9 +523,12 @@ body.col-resizing *{cursor:col-resize!important}
 }
 #editor th,#editor td{
   padding:8px 12px; text-align:left; min-width:48px; vertical-align:top;
-  border:0; border-bottom:1px solid var(--border);
+  border:0; border-right:1px solid var(--grid-line); border-bottom:1px solid var(--grid-line);
 }
+#editor tr > :last-child{border-right:0}
 #editor tr:last-child td{border-bottom:0}
+#editor th.edge-col-hover,#editor td.edge-col-hover{border-right-color:var(--accent)}
+#editor th.edge-row-hover,#editor td.edge-row-hover{border-bottom-color:var(--accent)}
 #editor th{background:var(--table-head); font-weight:600; color:var(--heading); border-bottom:1px solid var(--border-strong); letter-spacing:.01em}
 #editor td{background:transparent}
 #editor tbody tr:nth-child(even) td{background:var(--table-zebra)}
