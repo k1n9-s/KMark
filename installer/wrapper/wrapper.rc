@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "KMark"
             VALUE "FileDescription", "KMark 安装程序"
-            VALUE "FileVersion", "1.5.0.0"
+            VALUE "FileVersion", "1.5.1.0"
             VALUE "InternalName", "KMark-Setup"
-            VALUE "OriginalFilename", "KMark-1.5.0-win-x64-Setup.exe"
+            VALUE "OriginalFilename", "KMark-1.5.1-win-x64-Setup.exe"
             VALUE "ProductName", "KMark"
-            VALUE "ProductVersion", "1.5.0"
+            VALUE "ProductVersion", "1.5.1"
         END
     END
     BLOCK "VarFileInfo"

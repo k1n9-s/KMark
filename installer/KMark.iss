@@ -18,7 +18,7 @@
 ;             → 在 installer\wrapper 下 cargo build --release → 签名外壳 → 交付。
 
 #define AppName "KMark"
-#define AppVersion "1.5.0"
+#define AppVersion "1.5.1"
 #define AppExe "KMark.exe"
 #define AppPublisher "KMark"
 #define AppId "{{1C9C4E19-1AFB-4F9D-8CD9-CD01D4A7DD4F}"
@@ -37,7 +37,7 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-VersionInfoVersion=1.5.0.0
+VersionInfoVersion=1.5.1.0
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} {#AppVersion} 安装程序
 VersionInfoProductName={#AppName}
@@ -47,7 +47,7 @@ DefaultDirName={autopf}\KMark
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 OutputDir={#OutDir}
-OutputBaseFilename=KMark-1.5.0-win-x64-Setup
+OutputBaseFilename=KMark-1.5.1-win-x64-Setup
 SetupIconFile=assets\kmark.ico
 WizardStyle=modern
 DisableWelcomePage=no
@@ -76,7 +76,7 @@ Name: "chs"; MessagesFile: "deps\inno\is\tools\Languages\ChineseSimplified.isl"
 WelcomeLabel1=欢迎安装 [name]
 WelcomeLabel2=KMark 是一款用 Rust + WebView2 打造的所见即所得 Markdown 编辑器：点哪改哪，看到的始终是渲染后的效果，单文件约 1 MB。%n%n安装程序会把 KMark 装到本机目录 C://Program Files\KMark，并创建桌面与开始菜单快捷方式、登记到「已安装的应用」里，随时可以卸载。%n%n点击「下一步」继续。
 FinishedHeadingLabel=KMark 安装完成
-FinishedLabel=KMark 1.5.0 已安装到：[name]%n%n个人数据（草稿、设置、WebView2 缓存与更新安装包）保存在 %APPDATA%\KMark，卸载时默认保留。%n%n现在可以在 .md 文件上右键 →「打开方式」选择 KMark 并设为默认，之后双击即可直接编辑。%n%n点击「完成」关闭安装程序。
+FinishedLabel=KMark 1.5.1 已安装到：[name]%n%n个人数据（草稿、设置、WebView2 缓存与更新安装包）保存在 %APPDATA%\KMark，卸载时默认保留。%n%n现在可以在 .md 文件上右键 →「打开方式」选择 KMark 并设为默认，之后双击即可直接编辑。%n%n点击「完成」关闭安装程序。
 
 [CustomMessages]
 TaskGroup=附加任务：

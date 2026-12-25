@@ -18,7 +18,7 @@
   let dirty = false;
   let toastTimer = null;
   let currentFile = '';
-  let appVersion = '1.5.0';
+  let appVersion = '1.5.1';
   let isComposing = false;
 
   // 代码区把空白也按原样渲染（pre 默认会丢行尾空格；pre-wrap 可自动折行）
@@ -170,6 +170,7 @@
         break;
       case 'saved':
         currentFile = msg.data.file || currentFile;
+        if (Array.isArray(msg.data.renames) && msg.data.renames.length) applySavedRenames(msg.data.renames);
         clearDirty();
         toast('已保存');
         if (typeof highlightCurrentFile === 'function') highlightCurrentFile();
@@ -1494,6 +1495,21 @@
     if (data.ok) { handlePickedAttachment(data); return; }
     if (data.error) toast(data.error);
     if (typeof data.text === 'string' && data.text) insertPlainPastedText(data.text);
+  }
+  // 未保存文档的附件先由宿主暂存，保存时若目标 attachments/ 里已有同名不同内容的文件，
+  // 宿主会改名（如 "合同 (2).txt"）并回传 renames：同步卡片上的路径，后续打开/复制仍指向正确文件
+  function applySavedRenames(renames) {
+    const map = {};
+    (renames || []).forEach(function (r) { if (r && r.from && r.to) map[r.from] = r.to; });
+    if (!Object.keys(map).length) return;
+    editor.querySelectorAll('.attach-card').forEach(function (card) {
+      const cur = card.getAttribute('data-attach-src') || '';
+      const next = map[cur];
+      if (!next) return;
+      card.setAttribute('data-attach-src', next);
+      const md = card.getAttribute('data-md-text') || '';
+      if (md) card.setAttribute('data-md-text', md.replace('](' + cur, '](' + next));
+    });
   }
   // 粘贴分流：剪贴板是文件 → 宿主按路径挂载；是附件卡片 Markdown → 宿主带入附件后生成卡片；其余按纯文本
   function routePastedContent(hasFiles, text) {
@@ -4992,6 +5008,15 @@
       ag2.length = 0;
       handleAttachmentCopied({ ok: false, error: '找不到附件文件，无法复制' });
       check('附件复制: 宿主报错时仅提示不移除卡片', ag2.length === 0 && editor.textContent.indexOf('普通文字') !== -1);
+      // 未保存文档保存时附件同名冲突被宿主改名：卡片路径与 Markdown 同步更新
+      editor.innerHTML = markdownToHtml('[📎 合同.txt](attachments/合同.txt "5 B")');
+      const renCard = editor.querySelector('.attach-card');
+      applySavedRenames([{ from: 'attachments/合同.txt', to: 'attachments/合同%20%282%29.txt' }]);
+      check('附件保存: 同名冲突改名后同步卡片路径与 Markdown', !!renCard &&
+            renCard.getAttribute('data-attach-src') === 'attachments/合同%20%282%29.txt' &&
+            getMarkdown().indexOf('[📎 合同.txt](attachments/合同%20%282%29.txt "5 B")') !== -1, getMarkdown());
+      applySavedRenames([{ from: 'attachments/不存在.txt', to: 'attachments/其他.txt' }]);
+      check('附件保存: 无关改名不影响已有卡片', renCard.getAttribute('data-attach-src') === 'attachments/合同%20%282%29.txt');
       window.__kmarkIpcSpy = null;
       deselectAttach();
       editor.innerHTML = '<p><br></p>';

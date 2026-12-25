@@ -236,7 +236,7 @@ fn read_image_file(path: &Path) -> Result<(String, Vec<u8>, PathBuf), String> {
 
 fn read_local_image(src: &str, doc_file: Option<&str>) -> Result<(PathBuf, String, Vec<u8>), String> {
     let doc = doc_file.map(|s| s.trim()).filter(|s| !s.is_empty()).map(PathBuf::from);
-    let path = resolve_image_path(src, doc.as_deref())?;
+    let path = resolve_attachment_path(src, doc.as_deref())?;
     let (mime, bytes, abs) = read_image_file(&path)?;
     Ok((abs, mime, bytes))
 }
@@ -359,11 +359,25 @@ fn mime_of_attachment(path: &Path) -> &'static str {
     }
 }
 
-/// 把文件放进文档同目录的 attachments/，返回 (Markdown 相对地址, 文件名, 字节数)
-fn stage_attachment(src: &Path, doc: Option<&Path>) -> Result<(String, String, u64), String> {
-    let doc = doc.ok_or_else(|| "请先保存文档，再挂载附件".to_string())?;
-    let dir = doc.parent().filter(|d| !d.as_os_str().is_empty())
-        .ok_or_else(|| "无法确定文档所在目录".to_string())?;
+/// 未保存文档的附件暂存区（%APPDATA%\KMark\pending\attachments）：
+/// 文档还没落盘时先把附件放在这里，保存时再搬进文档同目录的 attachments/
+fn pending_root_dir() -> PathBuf { app_dir().join("pending") }
+fn pending_attachments_dir() -> PathBuf { pending_root_dir().join("attachments") }
+
+/// 保存成功后清空暂存区（引用的附件已复制进文档目录，残留的只是删除卡片后的孤立文件）
+fn clear_pending_attachments() {
+    let _ = std::fs::remove_dir_all(pending_root_dir());
+}
+
+/// 两个文件是否内容一致（先比大小；8 MB 以内再逐字节比，避免大文件重复读取）
+fn same_file_content(a: &Path, b: &Path, len: u64) -> bool {
+    let same_len = std::fs::metadata(a).map(|m| m.len() == len).unwrap_or(false);
+    same_len && (len > 8 * 1024 * 1024 || std::fs::read(a).ok() == std::fs::read(b).ok())
+}
+
+/// 把文件复制进指定的附件目录，返回 (Markdown 相对地址, 文件名, 字节数)
+/// 已在目标目录里的文件直接引用；同名且内容相同则复用，不同则自动编号 "(2)" 避免覆盖
+fn stage_into_dir(src: &Path, att_dir: &Path) -> Result<(String, String, u64), String> {
     let meta = std::fs::metadata(src).map_err(|e| format!("无法读取附件：{}", e))?;
     if !meta.is_file() { return Err("只能挂载文件".to_string()); }
     if meta.len() > ATTACH_MAX_BYTES {
@@ -372,13 +386,12 @@ fn stage_attachment(src: &Path, doc: Option<&Path>) -> Result<(String, String, u
     let name = safe_attachment_name(&src.file_name()
         .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "附件".to_string()));
     let src_abs = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-    let att_dir = dir.join("attachments");
-    let att_abs = std::fs::canonicalize(&att_dir).unwrap_or_else(|_| att_dir.clone());
-    // 文件已在 attachments/ 内：直接引用，不重复复制
+    let att_abs = std::fs::canonicalize(att_dir).unwrap_or_else(|_| att_dir.to_path_buf());
+    // 文件已在附件目录内：直接引用，不重复复制
     if src_abs.parent() == Some(att_abs.as_path()) {
         return Ok((format!("attachments/{}", encode_md_path(&name)), name, meta.len()));
     }
-    std::fs::create_dir_all(&att_dir).map_err(|e| format!("无法创建附件目录：{}", e))?;
+    std::fs::create_dir_all(att_dir).map_err(|e| format!("无法创建附件目录：{}", e))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{}", e)),
         _ => (name.clone(), String::new()),
@@ -387,9 +400,7 @@ fn stage_attachment(src: &Path, doc: Option<&Path>) -> Result<(String, String, u
     for n in 2..1000 {
         if !target.exists() { break; }
         // 同名且内容一致则复用，避免反复插入产生重复副本
-        let same = std::fs::metadata(&target).map(|m| m.len() == meta.len()).unwrap_or(false)
-            && (meta.len() > 8 * 1024 * 1024 || std::fs::read(&target).ok() == std::fs::read(&src_abs).ok());
-        if same {
+        if same_file_content(&target, &src_abs, meta.len()) {
             return Ok((format!("attachments/{}", encode_md_path(&name)), name, meta.len()));
         }
         target = att_dir.join(format!("{} ({}){}", stem, n, ext));
@@ -397,6 +408,100 @@ fn stage_attachment(src: &Path, doc: Option<&Path>) -> Result<(String, String, u
     std::fs::copy(&src_abs, &target).map_err(|e| format!("复制附件失败：{}", e))?;
     let final_name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
     Ok((format!("attachments/{}", encode_md_path(&final_name)), final_name, meta.len()))
+}
+
+/// 把文件放进文档同目录的 attachments/，返回 (Markdown 相对地址, 文件名, 字节数)；
+/// 文档尚未保存（doc 为 None）时放进会话暂存区，保存文档时再搬运
+fn stage_attachment(src: &Path, doc: Option<&Path>) -> Result<(String, String, u64), String> {
+    match doc {
+        Some(d) => {
+            let dir = d.parent().filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| "无法确定文档所在目录".to_string())?;
+            stage_into_dir(src, &dir.join("attachments"))
+        }
+        None => stage_into_dir(src, &pending_attachments_dir()),
+    }
+}
+
+/// 解析附件（及文档内图片）路径：已保存文档按文档目录解析；
+/// 未保存文档的 attachments/xxx 指向会话暂存区
+fn resolve_attachment_path(src: &str, doc: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(d) = doc { return resolve_image_path(src, Some(d)); }
+    let raw = src.trim();
+    if raw.is_empty() { return Err("图片地址为空".to_string()); }
+    if is_remote_or_data_src(raw) || raw.to_ascii_lowercase().starts_with("file://") {
+        return resolve_image_path(src, None);
+    }
+    let decoded = percent_decode_path(raw);
+    let normalized = decoded.replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("attachments/") {
+        if !rest.is_empty() && !rest.contains('/') && !rest.contains("..") {
+            return Ok(pending_attachments_dir().join(rest));
+        }
+    }
+    resolve_image_path(src, None)
+}
+
+/// 保存文档时，把会话暂存区里的附件复制到文档同目录的 attachments/，并返回更新后的 Markdown：
+/// 目标目录已有同名但内容不同的文件时改用 "名称 (2).ext"，同时改写正文里的引用（回传 renames 给前端同步卡片）
+fn materialize_pending_attachments(md: &str, doc: &Path) -> Result<(String, Vec<(String, String)>), String> {
+    let dir = doc.parent().filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "无法确定文档所在目录".to_string())?;
+    materialize_pending_into(md, &dir.join("attachments"), &pending_attachments_dir())
+}
+
+fn materialize_pending_into(md: &str, att_dir: &Path, pending: &Path) -> Result<(String, Vec<(String, String)>), String> {
+    // 找出正文里所有指向 attachments/xxx 的引用（附件卡片与图片）
+    const NEEDLE: &str = "](attachments/";
+    let mut refs: Vec<String> = Vec::new();
+    let mut from = 0usize;
+    while let Some(i) = md[from..].find(NEEDLE) {
+        let start = from + i + NEEDLE.len();
+        match md[start..].find(|c: char| matches!(c, ')' | '"' | '\'' | ' ' | '\n' | '\r')) {
+            Some(rel) => {
+                let enc = &md[start..start + rel];
+                if !enc.is_empty() { refs.push(enc.to_string()); }
+                from = start + rel;
+            }
+            None => break,
+        }
+    }
+    refs.sort(); refs.dedup();
+    let mut out = md.to_string();
+    let mut renames: Vec<(String, String)> = Vec::new();
+    for enc in refs {
+        let name = percent_decode_path(&enc);
+        // 只处理暂存区顶层文件（attachments/ 下的单个文件名），跳过嵌套路径与越界写法
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") { continue; }
+        let src = pending.join(&name);
+        if !src.is_file() { continue; }
+        let len = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        std::fs::create_dir_all(att_dir).map_err(|e| format!("无法创建附件目录：{}", e))?;
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{}", e)),
+            _ => (name.clone(), String::new()),
+        };
+        let mut final_name = name.clone();
+        let mut target = att_dir.join(&final_name);
+        let mut need_copy = true;
+        for n in 2..1000 {
+            if !target.exists() { need_copy = true; break; }
+            if same_file_content(&target, &src, len) { need_copy = false; break; }
+            final_name = format!("{} ({}){}", stem, n, ext);
+            target = att_dir.join(&final_name);
+        }
+        if need_copy {
+            std::fs::copy(&src, &target).map_err(|e| format!("复制附件失败（{}）：{}", name, e))?;
+        }
+        if final_name != name {
+            let old_src = format!("attachments/{}", enc);
+            let new_src = format!("attachments/{}", encode_md_path(&final_name));
+            out = out.replace(&format!("]({} \"", old_src), &format!("]({} \"", new_src))
+                     .replace(&format!("]({})", old_src), &format!("]({})", new_src));
+            renames.push((old_src, new_src));
+        }
+    }
+    Ok((out, renames))
 }
 
 /// 导出 HTML 时把附件链接换成内嵌 data URL，使单个 HTML 文件也能离线打开/下载附件
@@ -414,7 +519,7 @@ fn embed_attachments_in_html(html: &str, doc: Option<&Path>) -> String {
     }
     srcs.sort(); srcs.dedup();
     for src in srcs {
-        let path = match resolve_image_path(&src, doc) { Ok(p) => p, Err(_) => continue };
+        let path = match resolve_attachment_path(&src, doc) { Ok(p) => p, Err(_) => continue };
         if !std::fs::metadata(&path).map(|m| m.is_file() && m.len() <= ATTACH_EMBED_MAX_BYTES).unwrap_or(false) { continue; }
         let bytes = match std::fs::read(&path) { Ok(b) => b, Err(_) => continue };
         let data_url = format!("data:{};base64,{}", mime_of_attachment(&path), base64_encode(&bytes));
@@ -541,14 +646,10 @@ fn clipboard_text() -> Option<String> {
 fn paste_clipboard_files(wv: &WebView, doc: Option<&Path>) -> bool {
     let paths: Vec<PathBuf> = clipboard_paths().into_iter().filter(|p| p.is_file()).collect();
     if paths.is_empty() { return false; }
-    match doc {
-        Some(d) => {
-            for p in &paths {
-                if is_image_ext(p) { reply_picked_image(wv, p, Some(d)); }
-                else { reply_picked_attachment(wv, p, Some(d)); }
-            }
-        }
-        None => { reply(wv, "pickedAttachment", json!({ "ok": false, "error": "请先保存文档，再挂载附件" })); }
+    // 未保存文档（doc 为 None）同样可以粘贴：附件先进会话暂存区，图片按原路径插入
+    for p in &paths {
+        if is_image_ext(p) { reply_picked_image(wv, p, doc); }
+        else { reply_picked_attachment(wv, p, doc); }
     }
     true
 }
@@ -1411,7 +1512,18 @@ fn reply_picked_image(wv: &WebView, path: &Path, doc: Option<&Path>) {
     match read_image_file(path) {
         Ok((mime, bytes, _abs)) => {
             let size = bytes.len();
-            let md_src = image_md_src(path, doc);
+            // 未保存文档里从暂存区引用的图片（如复制的图片附件）：写相对附件路径，保存时随其余附件一起落盘
+            let md_src = match doc {
+                Some(_) => image_md_src(path, doc),
+                None => {
+                    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                    let pend = std::fs::canonicalize(pending_attachments_dir()).unwrap_or_else(|_| pending_attachments_dir());
+                    if abs.parent() == Some(pend.as_path()) {
+                        let name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        format!("attachments/{}", encode_md_path(&name))
+                    } else { image_md_src(path, None) }
+                }
+            };
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let alt = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
             let data_url = format!("data:{};base64,{}", mime, base64_encode(&bytes));
@@ -1506,6 +1618,7 @@ fn handle_message(
                 let pb = PathBuf::from(p);
                 match read_text(&pb) {
                     Ok(md) => {
+                        clear_pending_attachments();   // 切到已保存文档：未保存缓冲区作废，暂存区一并清空
                         let mut s = st.borrow_mut();
                         s.file = Some(pb.clone());
                         s.dirty = false;
@@ -1570,9 +1683,8 @@ fn handle_message(
             let doc: Option<PathBuf> = if file.is_empty() {
                 st.borrow().file.clone()
             } else { Some(PathBuf::from(file)) };
-            if doc.is_none() {
-                reply(wv, "pickedAttachment", json!({ "ok": false, "error": "请先保存文档，再挂载附件" }));
-            } else if let Some(picked) = FileDialog::new().set_title("选择附件").pick_files() {
+            // 未保存文档也能挂载：先放进会话暂存区，保存文档时再搬进它自己的 attachments/
+            if let Some(picked) = FileDialog::new().set_title("选择附件").pick_files() {
                 for p in picked { reply_picked_attachment(wv, &p, doc.as_deref()); }
             }
         }
@@ -1582,7 +1694,7 @@ fn handle_message(
             let doc: Option<PathBuf> = if file.is_empty() {
                 st.borrow().file.clone()
             } else { Some(PathBuf::from(file)) };
-            match resolve_image_path(&src, doc.as_deref()).and_then(|p| {
+            match resolve_attachment_path(&src, doc.as_deref()).and_then(|p| {
                 if p.is_file() { Ok(p) } else { Err("找不到附件文件".to_string()) }
             }) {
                 Ok(p) => {
@@ -1610,7 +1722,7 @@ fn handle_message(
             let cut = data.get("op").and_then(|x| x.as_str()).unwrap_or("copy") == "cut";
             let file = data.get("file").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             let doc: Option<PathBuf> = if file.is_empty() { st.borrow().file.clone() } else { Some(PathBuf::from(file)) };
-            let target = resolve_image_path(&src, doc.as_deref()).ok().filter(|p| p.is_file());
+            let target = resolve_attachment_path(&src, doc.as_deref()).ok().filter(|p| p.is_file());
             match target {
                 Some(p) => match clipboard_write(&[p], &md) {
                     Ok(()) => { reply(wv, "attachmentCopied", json!({ "ok": true, "cut": cut })); }
@@ -1639,14 +1751,14 @@ fn handle_message(
             let want = percent_decode_path(src.rsplit('/').next().unwrap_or(""));
             let from_clip = clipboard_paths().into_iter().find(|p| p.is_file() &&
                 p.file_name().map(|n| n.to_string_lossy() == want.as_str()).unwrap_or(false));
-            let source = from_clip.or_else(|| resolve_image_path(&src, doc.as_deref()).ok().filter(|p| p.is_file()));
-            match (source, doc.as_deref()) {
-                (Some(s), Some(d)) => match stage_attachment(&s, Some(d)) {
+            let source = from_clip.or_else(|| resolve_attachment_path(&src, doc.as_deref()).ok().filter(|p| p.is_file()));
+            // 未保存文档（doc 为 None）也能粘贴：附件进暂存区（或直接复用剪贴板里的文件）
+            match source {
+                Some(s) => match stage_attachment(&s, doc.as_deref()) {
                     Ok((rel, name, size)) => { reply(wv, "pickedAttachment", json!({ "ok": true, "src": rel, "name": name, "size": size })); }
                     Err(msg) => { reply(wv, "pasteAttachment", json!({ "ok": false, "text": md, "error": msg })); }
                 },
-                (_, None) => { reply(wv, "pasteAttachment", json!({ "ok": false, "text": md, "error": "请先保存文档，再挂载附件" })); }
-                (None, _) => { reply(wv, "pasteAttachment", json!({ "ok": false, "text": md })); }
+                None => { reply(wv, "pasteAttachment", json!({ "ok": false, "text": md })); }
             }
         }
         "openImageViewer" => {
@@ -1670,12 +1782,28 @@ fn handle_message(
                     .save_file()
             } else { Some(PathBuf::from(cur)) };
             if let Some(p) = path {
-                if std::fs::write(&p, md).is_ok() {
-                    let mut s = st.borrow_mut();
-                    s.file = Some(p.clone());
-                    s.dirty = false;
-                    set_title(wv, &s);
-                    reply(wv, "saved", json!({ "file": p.to_string_lossy() }));
+                // 未保存期间挂载/粘贴的附件暂存在会话目录：保存时搬进文档同目录的 attachments/，
+                // 同名冲突会自动改名并同步改写正文引用
+                match materialize_pending_attachments(md, &p) {
+                    Ok((final_md, renames)) => {
+                        if std::fs::write(&p, &final_md).is_ok() {
+                            clear_pending_attachments();
+                            let mut s = st.borrow_mut();
+                            s.file = Some(p.clone());
+                            s.dirty = false;
+                            set_title(wv, &s);
+                            let mut payload = json!({ "file": p.to_string_lossy() });
+                            if !renames.is_empty() {
+                                let list: Vec<Value> = renames.iter()
+                                    .map(|(from, to)| json!({ "from": from, "to": to })).collect();
+                                payload["renames"] = json!(list);
+                            }
+                            reply(wv, "saved", payload);
+                        } else {
+                            reply(wv, "toast", json!("保存失败：无法写入文件"));
+                        }
+                    }
+                    Err(msg) => { reply(wv, "toast", json!(format!("保存失败：{}", msg))); }
                 }
             }
         }
@@ -1685,6 +1813,7 @@ fn handle_message(
                 .pick_file()
             {
                 if let Ok(md) = read_text(&p) {
+                    clear_pending_attachments();   // 打开其它文档：清空未保存缓冲区的附件暂存
                     let mut s = st.borrow_mut();
                     s.file = Some(p.clone());
                     s.dirty = false;
@@ -1701,6 +1830,7 @@ fn handle_message(
                 .set_buttons(MessageButtons::YesNo)
                 .show();
             if matches!(yes, MessageDialogResult::Yes) {
+                clear_pending_attachments();
                 let mut s = st.borrow_mut();
                 s.file = None; s.dirty = false;
                 set_title(wv, &s);
@@ -1960,5 +2090,74 @@ mod tests {
         assert_eq!(image_mime_by_ext("JPG"), Some("image/jpeg"));
         assert_eq!(url_ext_mime("https://x.test/a/b.webp?x=1"), Some("image/webp"));
         assert_eq!(url_ext_mime("https://x.test/a/b"), None);
+    }
+
+    #[test]
+    fn stage_into_dir_copies_dedupes_and_numbers_conflicts() {
+        let base = std::env::temp_dir().join(format!("kmark_stage_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let att_dir = base.join("doc/attachments");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let a1 = src_dir.join("合同.txt");
+        std::fs::write(&a1, b"first").unwrap();
+        let (rel, name, size) = stage_into_dir(&a1, &att_dir).unwrap();
+        assert_eq!(rel, "attachments/合同.txt");
+        assert_eq!(name, "合同.txt");
+        assert_eq!(size, 5);
+        assert!(att_dir.join("合同.txt").is_file());
+        // 同一文件再次挂载：复用，不产生副本
+        assert_eq!(stage_into_dir(&a1, &att_dir).unwrap().0, "attachments/合同.txt");
+        // 已在附件目录内的文件：直接引用
+        assert_eq!(stage_into_dir(&att_dir.join("合同.txt"), &att_dir).unwrap().0, "attachments/合同.txt");
+        // 同名但内容不同：编号 (2) 且不覆盖原文件
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let a2 = other.join("合同.txt");
+        std::fs::write(&a2, b"second-different").unwrap();
+        let (rel2, name2, _) = stage_into_dir(&a2, &att_dir).unwrap();
+        assert_eq!(name2, "合同 (2).txt");
+        assert_eq!(rel2, "attachments/合同%20%282%29.txt");
+        assert_eq!(std::fs::read(att_dir.join("合同.txt")).unwrap(), b"first");
+        assert_eq!(std::fs::read(att_dir.join("合同 (2).txt")).unwrap(), b"second-different");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn materialize_pending_attachments_moves_files_and_rewrites_renames() {
+        let base = std::env::temp_dir().join(format!("kmark_materialize_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pending = base.join("pending/attachments");
+        let att_dir = base.join("doc/attachments");
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::create_dir_all(&att_dir).unwrap();
+        // 暂存区里有一份未保存文档挂载的附件
+        std::fs::write(pending.join("合同.txt"), b"pending-version").unwrap();
+        // 文档目录已有同名但内容不同的文件，另有一个与暂存内容完全相同的文件
+        std::fs::write(att_dir.join("合同.txt"), b"existing-different").unwrap();
+        std::fs::write(pending.join("相同.txt"), b"same").unwrap();
+        std::fs::write(att_dir.join("相同.txt"), b"same").unwrap();
+        let md = "开头\n\n[📎 合同.txt](attachments/合同.txt \"15 B\")\n\n[📎 相同.txt](attachments/相同.txt \"4 B\")\n\n[链接](attachments/不存在.pdf)\n";
+        let (out, renames) = materialize_pending_into(md, &att_dir, &pending).unwrap();
+        // 冲突文件被改名为 "合同 (2).txt"，正文引用同步改写；同内容文件直接复用不改名
+        assert_eq!(renames.len(), 1);
+        assert_eq!(renames[0].0, "attachments/合同.txt");
+        assert_eq!(renames[0].1, "attachments/合同%20%282%29.txt");
+        assert!(out.contains("[📎 合同.txt](attachments/合同%20%282%29.txt \"15 B\")"), "{}", out);
+        assert!(out.contains("[📎 相同.txt](attachments/相同.txt \"4 B\")"), "{}", out);
+        assert!(out.contains("[链接](attachments/不存在.pdf)"));
+        assert_eq!(std::fs::read(att_dir.join("合同.txt")).unwrap(), b"existing-different");
+        assert_eq!(std::fs::read(att_dir.join("合同 (2).txt")).unwrap(), b"pending-version");
+        // 无冲突时原样引用、不改名
+        let pending2 = base.join("pending2/attachments");
+        let att2 = base.join("doc2/attachments");
+        std::fs::create_dir_all(&pending2).unwrap();
+        std::fs::write(pending2.join("新附件.pdf"), b"pdf-bytes").unwrap();
+        let md2 = "[📎 新附件.pdf](attachments/新附件.pdf \"9 B\")";
+        let (out2, rn2) = materialize_pending_into(md2, &att2, &pending2).unwrap();
+        assert!(rn2.is_empty());
+        assert_eq!(out2, md2);
+        assert_eq!(std::fs::read(att2.join("新附件.pdf")).unwrap(), b"pdf-bytes");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
