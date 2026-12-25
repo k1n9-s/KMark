@@ -48,6 +48,8 @@ enum UserEvent {
     UpdateChecked(Result<Value, Value>),
     UpdateProgress { received: u64, total: u64 },
     UpdateDownloaded(Result<PathBuf, String>),
+    /// 从系统拖入编辑窗口的文件路径（图片和附件共用入口）
+    DroppedFiles(Vec<PathBuf>),
 }
 
 /// 读取文本文件：去掉 UTF-8 BOM；非 UTF-8 文件按有损编码兜底，避免直接打不开
@@ -109,7 +111,7 @@ fn is_remote_or_data_src(src: &str) -> bool {
     l.starts_with("http://") || l.starts_with("https://") || l.starts_with("data:") || l.starts_with("blob:")
 }
 
-/// 解析 Markdown 图片地址：支持绝对路径、相对当前文档目录的路径、file:// 与 %20 编码
+/// 解析文档中的本地文件路径（图片与附件共用）：绝对路径、相对文档目录、file:// 与 %20 编码
 fn resolve_image_path(src: &str, doc_file: Option<&Path>) -> Result<PathBuf, String> {
     let raw = src.trim();
     if raw.is_empty() { return Err("图片地址为空".to_string()); }
@@ -313,6 +315,112 @@ fn image_md_src(image: &Path, doc_file: Option<&Path>) -> String {
         .and_then(|dir| std::fs::canonicalize(dir).ok())
         .and_then(|dir| abs_img.strip_prefix(&dir).ok().map(|r| r.to_path_buf()));
     encode_md_path(&plain(&rel.unwrap_or_else(|| abs_img.clone())))
+}
+
+/* ============================================================
+ * 附件：任意文件随文档存放在同目录 attachments/，正文以相对路径挂载
+ * ============================================================ */
+const ATTACH_MAX_BYTES: u64 = 100 * 1024 * 1024;         // 单个附件上限 100 MB
+const ATTACH_EMBED_MAX_BYTES: u64 = 20 * 1024 * 1024;    // 导出 HTML 时内嵌附件上限 20 MB
+
+fn safe_attachment_name(name: &str) -> String {
+    let cleaned: String = name.chars().map(|ch| {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' }
+        else { ch }
+    }).collect();
+    let cleaned = cleaned.trim().trim_matches('.');
+    if cleaned.is_empty() { "附件".to_string() } else { cleaned.chars().take(120).collect() }
+}
+
+fn is_image_ext(path: &Path) -> bool {
+    matches!(path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "avif")
+}
+
+fn mime_of_attachment(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "pdf" => "application/pdf",
+        "txt" | "md" | "markdown" | "csv" | "json" | "log" => "text/plain; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif",
+        "webp" => "image/webp", "bmp" => "image/bmp", "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg", "wav" => "audio/wav", "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 把文件放进文档同目录的 attachments/，返回 (Markdown 相对地址, 文件名, 字节数)
+fn stage_attachment(src: &Path, doc: Option<&Path>) -> Result<(String, String, u64), String> {
+    let doc = doc.ok_or_else(|| "请先保存文档，再挂载附件".to_string())?;
+    let dir = doc.parent().filter(|d| !d.as_os_str().is_empty())
+        .ok_or_else(|| "无法确定文档所在目录".to_string())?;
+    let meta = std::fs::metadata(src).map_err(|e| format!("无法读取附件：{}", e))?;
+    if !meta.is_file() { return Err("只能挂载文件".to_string()); }
+    if meta.len() > ATTACH_MAX_BYTES {
+        return Err(format!("附件过大（{:.1} MB，上限 100 MB）", meta.len() as f64 / 1048576.0));
+    }
+    let name = safe_attachment_name(&src.file_name()
+        .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "附件".to_string()));
+    let src_abs = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let att_dir = dir.join("attachments");
+    let att_abs = std::fs::canonicalize(&att_dir).unwrap_or_else(|_| att_dir.clone());
+    // 文件已在 attachments/ 内：直接引用，不重复复制
+    if src_abs.parent() == Some(att_abs.as_path()) {
+        return Ok((format!("attachments/{}", encode_md_path(&name)), name, meta.len()));
+    }
+    std::fs::create_dir_all(&att_dir).map_err(|e| format!("无法创建附件目录：{}", e))?;
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{}", e)),
+        _ => (name.clone(), String::new()),
+    };
+    let mut target = att_dir.join(&name);
+    for n in 2..1000 {
+        if !target.exists() { break; }
+        // 同名且内容一致则复用，避免反复插入产生重复副本
+        let same = std::fs::metadata(&target).map(|m| m.len() == meta.len()).unwrap_or(false)
+            && (meta.len() > 8 * 1024 * 1024 || std::fs::read(&target).ok() == std::fs::read(&src_abs).ok());
+        if same {
+            return Ok((format!("attachments/{}", encode_md_path(&name)), name, meta.len()));
+        }
+        target = att_dir.join(format!("{} ({}){}", stem, n, ext));
+    }
+    std::fs::copy(&src_abs, &target).map_err(|e| format!("复制附件失败：{}", e))?;
+    let final_name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
+    Ok((format!("attachments/{}", encode_md_path(&final_name)), final_name, meta.len()))
+}
+
+/// 导出 HTML 时把附件链接换成内嵌 data URL，使单个 HTML 文件也能离线打开/下载附件
+fn embed_attachments_in_html(html: &str, doc: Option<&Path>) -> String {
+    let mut out = html.to_string();
+    let needle = "data-attach-src=\"";
+    let mut srcs: Vec<String> = Vec::new();
+    let mut pos = 0;
+    while let Some(i) = out[pos..].find(needle) {
+        let start = pos + i + needle.len();
+        if let Some(rel) = out[start..].find('"') {
+            srcs.push(out[start..start + rel].to_string());
+            pos = start + rel + 1;
+        } else { break; }
+    }
+    srcs.sort(); srcs.dedup();
+    for src in srcs {
+        let path = match resolve_image_path(&src, doc) { Ok(p) => p, Err(_) => continue };
+        if !std::fs::metadata(&path).map(|m| m.is_file() && m.len() <= ATTACH_EMBED_MAX_BYTES).unwrap_or(false) { continue; }
+        let bytes = match std::fs::read(&path) { Ok(b) => b, Err(_) => continue };
+        let data_url = format!("data:{};base64,{}", mime_of_attachment(&path), base64_encode(&bytes));
+        out = out.replace(&format!("href=\"{}\"", src), &format!("href=\"{}\"", data_url));
+    }
+    out
 }
 
 /// 从命令行参数里取要打开的文件：双击关联的 .md / "打开方式" / 拖到 exe 上都会把路径作为首个参数传入
@@ -788,12 +896,25 @@ fn purge_webview_data(ud: &std::path::Path) {
 /// 构建 WebView：只关 GPU（保留 WebView2 沙箱），IPC 转发到事件循环。
 fn build_webview(window: &tao::window::Window, html: &str, proxy: &EventLoopProxy<UserEvent>) -> wry::Result<WebView> {
     let ipc_proxy = proxy.clone();
+    let drop_proxy = proxy.clone();
     WebViewBuilder::new()
         .with_html(html)
         .with_additional_browser_args("--disable-gpu --no-sandbox")
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let msg = req.into_body();
             let _ = ipc_proxy.send_event(UserEvent::Ipc(msg));
+        })
+        .with_drag_drop_handler(move |event| {
+            match event {
+                wry::DragDropEvent::Drop { paths, .. } => {
+                    if !paths.is_empty() {
+                        let _ = drop_proxy.send_event(UserEvent::DroppedFiles(paths));
+                    }
+                    true
+                }
+                wry::DragDropEvent::Enter { .. } | wry::DragDropEvent::Over { .. } => true,
+                _ => false,
+            }
         })
         .build(window)
 }
@@ -992,6 +1113,9 @@ fn main() {
             Event::UserEvent(UserEvent::Ipc(msg)) => {
                 handle_message(&wv_loop, &msg, &state, selftest, &proxy_for_pdf, event_loop_target, &viewers, &main_window);
             }
+            Event::UserEvent(UserEvent::DroppedFiles(paths)) => {
+                handle_dropped_files(&wv_loop, &paths, &state);
+            }
             Event::UserEvent(UserEvent::ViewerIpc { vid, msg }) => {
                 let v: Value = serde_json::from_str(&msg).unwrap_or(Value::Null);
                 match v.get("action").and_then(|x| x.as_str()).unwrap_or("") {
@@ -1152,6 +1276,43 @@ fn open_external_file(wv: &WebView, st: &Rc<RefCell<State>>, path: &Path) {
     }
 }
 
+/// 选择/拖入图片后统一回传给前端：显示用 data URL，Markdown 中仍写相对/绝对路径
+fn reply_picked_image(wv: &WebView, path: &Path, doc: Option<&Path>) {
+    match read_image_file(path) {
+        Ok((mime, bytes, _abs)) => {
+            let size = bytes.len();
+            let md_src = image_md_src(path, doc);
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let alt = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
+            let data_url = format!("data:{};base64,{}", mime, base64_encode(&bytes));
+            reply(wv, "pickedImage", json!({
+                "ok": true, "src": md_src, "name": name, "alt": alt,
+                "dataUrl": data_url, "size": size
+            }));
+        }
+        Err(msg) => { reply(wv, "pickedImage", json!({ "ok": false, "error": msg })); }
+    }
+}
+
+/// 选择/拖入附件后统一回传给前端：复制进 attachments/ 并回传相对路径
+fn reply_picked_attachment(wv: &WebView, path: &Path, doc: Option<&Path>) {
+    match stage_attachment(path, doc) {
+        Ok((src, name, size)) => {
+            reply(wv, "pickedAttachment", json!({ "ok": true, "src": src, "name": name, "size": size }));
+        }
+        Err(msg) => { reply(wv, "pickedAttachment", json!({ "ok": false, "error": msg })); }
+    }
+}
+
+/// 系统文件拖入编辑窗口：图片走图片流程，其它文件挂载为附件
+fn handle_dropped_files(wv: &WebView, paths: &[PathBuf], st: &Rc<RefCell<State>>) {
+    let doc = st.borrow().file.clone();
+    for p in paths {
+        if is_image_ext(p) { reply_picked_image(wv, p, doc.as_deref()); }
+        else { reply_picked_attachment(wv, p, doc.as_deref()); }
+    }
+}
+
 fn handle_message(
     wv: &WebView,
     raw: &str,
@@ -1266,25 +1427,50 @@ fn handle_message(
             let doc: Option<PathBuf> = if file.is_empty() {
                 st.borrow().file.clone()
             } else { Some(PathBuf::from(file)) };
-            let picked = FileDialog::new()
+            if let Some(p) = FileDialog::new()
                 .set_title("选择图片")
                 .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "avif"])
-                .pick_file();
-            if let Some(p) = picked {
-                match read_image_file(&p) {
-                    Ok((mime, bytes, _abs)) => {
-                        let size = bytes.len();
-                        let md_src = image_md_src(&p, doc.as_deref());
-                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        let alt = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
-                        let data_url = format!("data:{};base64,{}", mime, base64_encode(&bytes));
-                        reply(wv, "pickedImage", json!({
-                            "ok": true, "src": md_src, "name": name, "alt": alt,
-                            "dataUrl": data_url, "size": size
-                        }));
+                .pick_file()
+            {
+                reply_picked_image(wv, &p, doc.as_deref());
+            }
+        }
+        "pickAttachment" => {
+            let file = data.get("file").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let doc: Option<PathBuf> = if file.is_empty() {
+                st.borrow().file.clone()
+            } else { Some(PathBuf::from(file)) };
+            if doc.is_none() {
+                reply(wv, "pickedAttachment", json!({ "ok": false, "error": "请先保存文档，再挂载附件" }));
+            } else if let Some(picked) = FileDialog::new().set_title("选择附件").pick_files() {
+                for p in picked { reply_picked_attachment(wv, &p, doc.as_deref()); }
+            }
+        }
+        "openAttachment" | "saveAttachment" => {
+            let src = data.get("src").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let file = data.get("file").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let doc: Option<PathBuf> = if file.is_empty() {
+                st.borrow().file.clone()
+            } else { Some(PathBuf::from(file)) };
+            match resolve_image_path(&src, doc.as_deref()).and_then(|p| {
+                if p.is_file() { Ok(p) } else { Err("找不到附件文件".to_string()) }
+            }) {
+                Ok(p) => {
+                    if action == "openAttachment" {
+                        if let Err(e) = shell_execute("open", &p.to_string_lossy(), None) {
+                            reply(wv, "toast", json!(format!("无法打开附件（错误 {}）", e)));
+                        }
+                    } else if let Some(dst) = FileDialog::new()
+                        .set_title("另存附件")
+                        .set_file_name(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "附件".to_string()))
+                        .save_file()
+                    {
+                        if let Err(e) = std::fs::copy(&p, &dst) {
+                            reply(wv, "toast", json!(format!("另存附件失败：{}", e)));
+                        }
                     }
-                    Err(msg) => { reply(wv, "pickedImage", json!({ "ok": false, "error": msg })); }
                 }
+                Err(msg) => { reply(wv, "toast", json!(msg)); }
             }
         }
         "openImageViewer" => {
@@ -1386,6 +1572,8 @@ fn handle_message(
         }
         "export" => {
             let html = data.get("html").and_then(|x| x.as_str()).unwrap_or("");
+            let doc = st.borrow().file.clone();
+            let html = embed_attachments_in_html(html, doc.as_deref());
             if let Some(p) = FileDialog::new()
                 .add_filter("HTML", &["html", "htm"])
                 .set_file_name("文档.html")

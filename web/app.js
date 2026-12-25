@@ -18,7 +18,7 @@
   let dirty = false;
   let toastTimer = null;
   let currentFile = '';
-  let appVersion = '1.4.0';
+  let appVersion = '1.5.0';
   let isComposing = false;
 
   // 代码区把空白也按原样渲染（pre 默认会丢行尾空格；pre-wrap 可自动折行）
@@ -180,6 +180,9 @@
         break;
       case 'pickedImage':
         handlePickedImage(msg.data || {});
+        break;
+      case 'pickedAttachment':
+        if (typeof handlePickedAttachment === 'function') handlePickedAttachment(msg.data || {});
         break;
       case 'toast':
         toast(msg.data || '');
@@ -787,12 +790,87 @@
       '" data-md-alt="' + escapeAttr(alt) + '"' + (title ? ' data-md-title="' + escapeAttr(title) + '"' : '') +
       (width ? ' data-md-width="' + width + '"' : '') + '>';
   }
-  // 行内解析：粗体/斜体/删除线/行内代码/链接/图片（含 HTML <img ...> 写法）
+  // 附件：按扩展名给出图标与类型标签
+  function attachKindOf(name) {
+    const e = String(name || '').split('.').pop().toLowerCase();
+    if (e === 'pdf') return { icon: '📕', label: 'PDF 文档' };
+    if (['doc', 'docx', 'rtf', 'txt', 'md', 'markdown', 'odt', 'pages'].includes(e)) return { icon: '📄', label: '文档' };
+    if (['xls', 'xlsx', 'csv', 'tsv', 'ods', 'numbers'].includes(e)) return { icon: '📊', label: '表格' };
+    if (['ppt', 'pptx', 'key', 'odp'].includes(e)) return { icon: '📽', label: '演示文稿' };
+    if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'].includes(e)) return { icon: '🗜', label: '压缩包' };
+    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'avif'].includes(e)) return { icon: '🖼', label: '图片' };
+    if (['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac'].includes(e)) return { icon: '🎵', label: '音频' };
+    if (['mp4', 'mov', 'avi', 'mkv', 'webm', 'wmv'].includes(e)) return { icon: '🎬', label: '视频' };
+    if (['exe', 'msi', 'bat', 'cmd', 'ps1', 'sh', 'dll', 'app'].includes(e)) return { icon: '⚙', label: '程序' };
+    return { icon: '📎', label: '附件' };
+  }
+  function formatAttachSize(n) {
+    const v = Number(n);
+    if (!(v > 0)) return '';
+    if (v < 1024) return v + ' B';
+    if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
+    return (v / 1024 / 1024).toFixed(1) + ' MB';
+  }
+  // 附件卡片：[📎 文件名.ext](attachments/文件名.ext "1.2 KB")
+  // data-md-text 保存原始 Markdown 写法，显示与保存都不丢失路径、标题、大小
+  function attachCardHtml(labelRaw, targetRaw) {
+    const parsed = splitImgTarget(targetRaw);
+    const name = labelRaw || '';
+    const src = parsed.src.replace(/"/g, '&quot;');
+    const sizeLabel = parsed.title.replace(/"/g, '&quot;');
+    const md = ('[📎 ' + labelRaw + '](' + targetRaw + ')').replace(/"/g, '&quot;');
+    const kind = attachKindOf(name.replace(/&amp;/g, '&'));
+    const meta = [sizeLabel, kind.label].filter(Boolean).join(' · ');
+    return '<span class="attach-card" contenteditable="false" data-md-text="' + md +
+      '" data-attach-src="' + src + '" data-attach-name="' + name.replace(/"/g, '&quot;') +
+      '" data-attach-size="' + sizeLabel + '">' +
+      '<span class="ac-ic">' + kind.icon + '</span>' +
+      '<span class="ac-main"><span class="ac-name">' + name + '</span>' +
+      (meta ? '<span class="ac-meta">' + meta + '</span>' : '') + '</span>' +
+      '<span class="ac-actions"><a class="ac-btn ac-open" href="' + src + '" download="' + name.replace(/"/g, '&quot;') + '">打开</a>' +
+      '<button class="ac-btn ac-save" type="button">另存</button></span></span>';
+  }
+  // 表格尺寸注释：<!-- kmark-table: cols=120,180; rows=36,32; width=540 -->
+  // 注释对普通 Markdown 渲染器不可见，表格本体仍是标准 GFM，KMark 读回后还原列宽/行高/表宽
+  function parseTableSizeList(s) {
+    return String(s || '').split(',').map(x => Math.round(parseFloat(x))).filter(x => x > 0);
+  }
+  function parseTableSizeComment(body) {
+    const out = { cols: [], rows: [], width: 0 };
+    const parts = String(body || '').match(/(?:cols|rows|width)\s*=\s*[^;]+/g) || [];
+    parts.forEach(function (part) {
+      const kv = part.trim().match(/^(cols|rows|width)\s*=\s*(.+)$/);
+      if (!kv) return;
+      if (kv[1] === 'width') out.width = Math.round(parseFloat(kv[2])) || 0;
+      else out[kv[1]] = parseTableSizeList(kv[2]);
+    });
+    return out;
+  }
+  function tableSizeAttrs(size) {
+    let a = '';
+    if (size.cols && size.cols.length) a += ' data-kmark-cols="' + size.cols.join(',') + '"';
+    if (size.rows && size.rows.length) a += ' data-kmark-rows="' + size.rows.join(',') + '"';
+    if (size.width > 0) a += ' data-kmark-width="' + size.width + '"';
+    return a;
+  }
+  function tableSizeOf(el) {
+    return {
+      cols: parseTableSizeList(el.getAttribute('data-kmark-cols')),
+      rows: parseTableSizeList(el.getAttribute('data-kmark-rows')),
+      width: Math.round(parseFloat(el.getAttribute('data-kmark-width') || '0')) || 0
+    };
+  }
+
+  // 行内解析：粗体/斜体/删除线/行内代码/链接/图片/附件（含 HTML <img ...> 写法）
   function inline(s) {
-    // 行内代码与 HTML <img> 先抽出占位：代码里的符号不参与格式解析，<img> 不被转义
-    const codes = [], rawImgs = [];
+    // 行内代码、HTML <img> 与附件先抽出占位：代码里的符号不参与格式解析，标签不被转义
+    const codes = [], rawImgs = [], rawAttach = [];
     s = String(s).replace(/`([^`]+)`/g, function (_, c) { codes.push(c); return '\u0003' + (codes.length - 1) + '\u0004'; });
     s = s.replace(/<img\b[^>]*>/gi, function (m) { rawImgs.push(m); return '\u0001' + (rawImgs.length - 1) + '\u0002'; });
+    s = s.replace(/\[📎 ([^\]]+)\]\(([^)]+)\)/g, function (m, label, target) {
+      rawAttach.push({ label: label, target: target });
+      return '\u0005' + (rawAttach.length - 1) + '\u0006';
+    });
     let out = escapeHtml(s);
     out = out.replace(/\u0003(\d+)\u0004/g, function (_, i) { return '<code>' + escapeHtml(codes[Number(i)]) + '</code>'; });
     out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
@@ -808,6 +886,7 @@
         (title ? ' data-md-title="' + title + '"' : '') + '>';
     });
     out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+    out = out.replace(/\u0005(\d+)\u0006/g, function (_, i) { return attachCardHtml(rawAttach[Number(i)].label, rawAttach[Number(i)].target); });
     out = out.replace(/\u0001(\d+)\u0002/g, function (_, i) { return htmlImgTag(rawImgs[Number(i)]); });
     return out;
   }
@@ -818,10 +897,14 @@
     let i = 0;
     let listType = null; // 'ul' | 'ol'
     let inCode = false, codeLang = '', codeBuf = [];
+    let pendingTableSize = null;
     function closeList() { if (listType) { out.push('</' + listType + '>'); listType = null; } }
 
     while (i < lines.length) {
       const line = lines[i];
+      if (pendingTableSize && !/^\s*$/.test(line) && !/^\s*<!--\s*kmark-table:/i.test(line) && !/^\s*\|.*\|\s*$/.test(line)) {
+        pendingTableSize = null;
+      }
 
       // 围栏代码块
       const fence = line.match(/^\s*```\s*(\w*)\s*$/);
@@ -901,6 +984,14 @@
         continue;
       }
 
+      // 表格尺寸注释（紧邻表格上方，允许中间隔空行）
+      m = line.match(/^\s*<!--\s*kmark-table:\s*([^>]*?)-->\s*$/i);
+      if (m) {
+        closeList();
+        pendingTableSize = parseTableSizeComment(m[1]);
+        i++; continue;
+      }
+
       // 表格
       if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
         closeList();
@@ -911,7 +1002,9 @@
           rows.push(lines[i].split('|').slice(1, -1).map(x => x.trim()));
           i++;
         }
-        let t = '<table><thead><tr>' + header.map(h => '<th>' + inline(h) + '</th>').join('') + '</tr></thead><tbody>';
+        const sizeAttr = pendingTableSize ? tableSizeAttrs(pendingTableSize) : '';
+        pendingTableSize = null;
+        let t = '<table' + sizeAttr + '><thead><tr>' + header.map(h => '<th>' + inline(h) + '</th>').join('') + '</tr></thead><tbody>';
         for (const r of rows) t += '<tr>' + r.map(c => '<td>' + inline(c) + '</td>').join('') + '</tr>';
         t += '</tbody></table>';
         out.push(t);
@@ -927,6 +1020,7 @@
         if (/^\s*$/.test(nx) || /^#{1,6}\s/.test(nx) || /^[-*+]\s/.test(nx) ||
             /^\d+\.\s/.test(nx) || /^>\s?/.test(nx) || /^\s*```/.test(nx) ||
             /^\s*(---+|\*\*\*+|___+)\s*$/.test(nx) || /^\s*\|.*\|\s*$/.test(nx) ||
+            /^\s*\[📎\s/.test(nx) || /^\s*<!--\s*kmark-table:/i.test(nx) ||
             /^\s*(?:<p\b[^>]*>\s*)?<img\b[^>]*>/i.test(nx)) break;
         para.push(nx); i++;
       }
@@ -969,7 +1063,9 @@
           case 'a': s += '[' + inner + '](' + (node.getAttribute('href') || '') + ')'; break;
           case 'img': s += imgMdOf(node); break;
           case 'span':
-            if (node.classList && node.classList.contains('img-fallback')) s += imgMdOf(node);
+            if (node.classList && node.classList.contains('attach-card')) {
+              s += node.getAttribute('data-md-text') || ('[📎 ' + (node.getAttribute('data-attach-name') || '') + '](' + (node.getAttribute('data-attach-src') || '') + ')');
+            } else if (node.classList && node.classList.contains('img-fallback')) s += imgMdOf(node);
             else s += inner;
             break;
           case 'br': s += '\n'; break;
@@ -1051,7 +1147,17 @@
             rows.push('| ' + tds.join(' | ') + ' |');
           });
         }
-        return rows.join('\n');
+        // 拖拽调整过尺寸的表格，在表格上方写一行尺寸注释（普通 Markdown 渲染器会忽略）
+        const sz = tableSizeOf(el);
+        let sizeLine = '';
+        if (sz.cols.length || sz.rows.length) {
+          const parts = [];
+          if (sz.cols.length) parts.push('cols=' + sz.cols.join(','));
+          if (sz.rows.length) parts.push('rows=' + sz.rows.join(','));
+          if (sz.width > 0) parts.push('width=' + sz.width);
+          sizeLine = '<!-- kmark-table: ' + parts.join('; ') + ' -->\n';
+        }
+        return sizeLine + rows.join('\n');
       }
       default: return htmlInline(el);
     }
@@ -1071,6 +1177,7 @@
     deselectImage();
     editor.innerHTML = markdownToHtml(md || '');
     applyImgWidths(editor);
+    applyTableSizes(editor);
     ensureEmptyParagraph();
     hydrateImages(editor);
     updateEmptyState();
@@ -1261,6 +1368,77 @@
     toast('已插入图片：' + (data.name || data.src));
   }
 
+  /* ---------- 附件：内容中挂载任意文件 ----------
+   * 宿主把文件复制到当前文档同目录的 attachments/，回传相对路径；
+   * 正文里写成 [📎 文件名.ext](attachments/文件名.ext "1.2 KB")，渲染为附件卡片。
+   */
+  let selectedAttach = null;
+
+  // 通过「格式 → 附件…」或 Ctrl+Shift+A 选择文件
+  function insertAttachmentCmd() { bridge('pickAttachment', { file: currentFile || '' }); }
+
+  function handlePickedAttachment(data) {
+    if (!data || !data.ok || !data.src) {
+      if (data && data.error) toast(data.error);
+      return;
+    }
+    const name = String(data.name || data.src.split('/').pop() || '附件').replace(/[\[\]]/g, '_');
+    const sizeLabel = formatAttachSize(data.size);
+    const md = '[📎 ' + name + '](' + data.src + (sizeLabel ? ' "' + sizeLabel + '"' : '') + ')';
+    const holder = document.createElement('p');
+    holder.innerHTML = inline(md);
+    const card = holder.querySelector('.attach-card');
+    if (!card) return;
+    const top = currentTopBlock();
+    const p = document.createElement('p');
+    p.appendChild(card);
+    const placeholderOnly = top && top.parentElement === editor && top.tagName === 'P' &&
+      editor.children.length === 1 && !contentHasAnything(top);
+    if (placeholderOnly) editor.replaceChild(p, top);
+    else if (top && top.parentElement === editor) editor.insertBefore(p, top.nextSibling);
+    else editor.appendChild(p);
+    let after = p.nextSibling;
+    if (!after) {
+      after = document.createElement('p'); after.innerHTML = '<br>';
+      editor.appendChild(after);
+    }
+    placeCaretAtStart(after);
+    updateEmptyState();
+    buildOutline();
+    refreshMenus();
+    markDirty();
+    toast('已挂载附件：' + (data.name || name));
+  }
+
+  function selectAttach(el) {
+    if (!el || !el.isConnected) return;
+    deselectAttach();
+    selectedAttach = el;
+    el.classList.add('attach-selected');
+  }
+  function deselectAttach() {
+    if (selectedAttach) { selectedAttach.classList.remove('attach-selected'); selectedAttach = null; }
+  }
+  function removeSelectedAttach() {
+    const el = selectedAttach;
+    if (!el || !el.isConnected) { deselectAttach(); return; }
+    const p = el.closest('p');
+    deselectAttach();
+    el.remove();
+    if (p && p.isConnected && p.childNodes.length === 0) p.remove();
+    ensureEmptyParagraph();
+    updateEmptyState();
+    markDirty();
+  }
+  function openAttach(card) {
+    if (!card) return;
+    bridge('openAttachment', { src: card.getAttribute('data-attach-src') || '', file: currentFile || '' });
+  }
+  function saveAttach(card) {
+    if (!card) return;
+    bridge('saveAttachment', { src: card.getAttribute('data-attach-src') || '', file: currentFile || '' });
+  }
+
   /* ---------- 图片选中与拖动调整显示大小 ----------
    * 点击图片选中，浮出 8 个手柄（四角 + 四边）：拖动按原始宽高比等比缩放，不拉伸变形。
    * 宽度记在 img 的 data-md-width 上；保存时写成 HTML <img ... width="400">（标准 Markdown 没有尺寸语法），
@@ -1380,6 +1558,8 @@
 
   function selectImage(img) {
     if (!img || img.tagName !== 'IMG') return;
+    if (typeof deselectTable === 'function') deselectTable();
+    if (typeof deselectAttach === 'function') deselectAttach();
     if (selectedImg === img) { syncImageTools(); return; }
     if (selectedImg) selectedImg.classList.remove('img-selected');
     selectedImg = img;
@@ -1908,7 +2088,7 @@
     if (e.target && e.target.tagName === 'INPUT') return;
     // 中文输入法组词过程中的按键不拦截（否则会打断组合输入）
     if (e.isComposing || e.keyCode === 229) return;
-    // 选中图片时的按键：Esc 取消选中；Delete / Backspace 删除图片
+    // 选中图片/附件时的按键：Esc 取消选中；Delete / Backspace 删除
     if (selectedImg && selectedImg.isConnected) {
       if (e.key === 'Escape') { e.preventDefault(); deselectImage(); return; }
       if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -1916,6 +2096,17 @@
         if (!sel0 || !sel0.rangeCount || sel0.getRangeAt(0).collapsed) {
           e.preventDefault();
           removeSelectedImage();
+          return;
+        }
+      }
+    }
+    if (selectedAttach && selectedAttach.isConnected) {
+      if (e.key === 'Escape') { e.preventDefault(); deselectAttach(); return; }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        const sel0 = window.getSelection();
+        if (!sel0 || !sel0.rangeCount || sel0.getRangeAt(0).collapsed) {
+          e.preventDefault();
+          removeSelectedAttach();
           return;
         }
       }
@@ -2001,9 +2192,26 @@
   }
   // 代码块底部按钮：事件委托
   editor.addEventListener('click', function (e) {
+    // 附件卡片按钮：打开 / 另存为
+    const acBtn = e.target && e.target.closest ? e.target.closest('.attach-card .ac-btn') : null;
+    if (acBtn) {
+      e.preventDefault();
+      const card = acBtn.closest('.attach-card');
+      if (acBtn.classList.contains('ac-open')) openAttach(card);
+      else saveAttach(card);
+      return;
+    }
+    // 点击附件卡片：选中（可 Delete 删除；双击打开）
+    const ac = e.target && e.target.closest ? e.target.closest('.attach-card') : null;
+    if (ac) { selectAttach(ac); deselectImage(); return; }
     // 点击图片：选中并显示缩放手柄；点其他位置取消选中
     if (e.target && e.target.tagName === 'IMG') { selectImage(e.target); return; }
     if (selectedImg) deselectImage();
+    if (selectedAttach) deselectAttach();
+    // 点击表格：显示列/行/表宽拖拽手柄（不阻止单元格正常编辑）
+    const tbl = e.target && e.target.closest ? e.target.closest('table') : null;
+    if (tbl) selectTable(tbl);
+    else if (selectedTable) deselectTable();
     const btn = e.target && e.target.closest ? e.target.closest('button.code-add') : null;
     if (btn) {
       e.preventDefault();
@@ -2031,11 +2239,22 @@
     syncCodeHighlight(wrapEl);
     markDirty();
   });
-  // 点击语言输入框时阻止编辑器抢焦点；点图片时不移动光标、不触发原生拖拽
+  // 点击语言输入框时阻止编辑器抢焦点；点图片/附件时不移动光标、不触发原生拖拽
   editor.addEventListener('mousedown', function (e) {
-    if (e.target && e.target.tagName === 'IMG') { e.preventDefault(); return; }
+    if (e.target && e.target.tagName === 'IMG') { e.preventDefault(); if (typeof deselectTable === 'function') deselectTable(); return; }
+    if (e.target && e.target.closest && e.target.closest('.attach-card')) {
+      e.preventDefault(); if (typeof deselectTable === 'function') deselectTable(); return;
+    }
     if (e.target && e.target.tagName === 'INPUT' && e.target.classList.contains('code-lang')) {
       e.stopPropagation();
+    }
+  });
+  // 双击附件卡片：用系统默认程序打开
+  editor.addEventListener('dblclick', function (e) {
+    const ac = e.target && e.target.closest ? e.target.closest('.attach-card') : null;
+    if (ac && !(e.target.closest && e.target.closest('.ac-btn'))) {
+      e.preventDefault();
+      openAttach(ac);
     }
   });
 
@@ -2071,6 +2290,8 @@
   document.addEventListener('mousedown', function (e) {
     const menu = document.getElementById('table-menu');
     if (menu && menu.classList.contains('on') && !menu.contains(e.target)) menu.classList.remove('on');
+    if (selectedTable && !(e.target && e.target.closest &&
+        (e.target.closest('#table-tools') || e.target.closest('table')))) deselectTable();
   });
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') {
@@ -2470,6 +2691,55 @@
   /* ============================================================
    * 第七部分：表格编辑
    * ============================================================ */
+  // 把 data-kmark-cols / rows 里记下的尺寸应用到表格（未调整过的表格保持自适应）
+  function applyTableSizes(root) {
+    if (!root || !root.querySelectorAll) return;
+    root.querySelectorAll('table[data-kmark-cols],table[data-kmark-rows],table[data-kmark-width]').forEach(function (table) {
+      const sz = tableSizeOf(table);
+      const trs = Array.from(table.querySelectorAll('tr'));
+      if (sz.cols.length) {
+        table.style.tableLayout = 'fixed';
+        table.style.width = 'auto';
+        trs.forEach(function (tr) {
+          Array.from(tr.children).forEach(function (cell, idx) {
+            if (sz.cols[idx] > 0) cell.style.width = sz.cols[idx] + 'px';
+          });
+        });
+      }
+      if (sz.rows.length) {
+        trs.forEach(function (tr, idx) {
+          if (sz.rows[idx] > 0) tr.style.height = sz.rows[idx] + 'px';
+        });
+      }
+    });
+  }
+  // 增删行/列后按 DOM 上保留的内联尺寸重建数组，任意位置增删都不错位
+  function syncTableSizeAttrs(table) {
+    if (!table) return;
+    const sz = tableSizeOf(table);
+    if (!sz.cols.length && !sz.rows.length) return;
+    const trs = Array.from(table.querySelectorAll('tr'));
+    if (sz.cols.length) {
+      const avg = Math.max(80, Math.round(sz.cols.reduce((a, b) => a + b, 0) / sz.cols.length));
+      const first = trs[0];
+      const cols = first ? Array.from(first.children).map((c, i) => {
+        const w = parseFloat(c.style.width);
+        return w > 0 ? Math.round(w) : (sz.cols[i] || avg);
+      }) : [];
+      sz.cols = cols;
+      table.setAttribute('data-kmark-cols', sz.cols.join(','));
+      table.setAttribute('data-kmark-width', String(sz.cols.reduce((a, b) => a + b, 0)));
+    }
+    if (sz.rows.length) {
+      sz.rows = trs.map((tr, i) => {
+        const h = parseFloat(tr.style.height);
+        return h > 0 ? Math.round(h) : (sz.rows[i] || 0);
+      });
+      table.setAttribute('data-kmark-rows', sz.rows.join(','));
+    }
+    applyTableSizes(table);
+  }
+
   // 生成一张空白 GFM 表格（rows 行数据 + 1 行表头，cols 列）
   function buildTableDom(rows, cols) {
     const table = document.createElement('table');
@@ -2552,6 +2822,7 @@
       const body = table.querySelector('tbody');
       if (body) body.appendChild(tr); else table.appendChild(tr);
     }
+    syncTableSizeAttrs(table);
     return tr;
   }
 
@@ -2564,6 +2835,7 @@
       cell.setAttribute('data-cell', '1');
       if (ref) tr.insertBefore(cell, ref); else tr.appendChild(cell);
     });
+    syncTableSizeAttrs(table);
   }
 
   function deleteTableRow(tr) {
@@ -2573,6 +2845,7 @@
     if (body) {
       if (body.children.length <= 1) { deleteTable(table); return; }
       tr.remove();
+      syncTableSizeAttrs(table);
     } else {
       // 删表头行等于删整表
       deleteTable(table);
@@ -2588,10 +2861,12 @@
     rows.forEach(function (tr) { if (tr.children.length > maxCols) maxCols = tr.children.length; });
     if (maxCols <= 1) { deleteTable(table); return; }
     rows.forEach(function (tr) { if (tr.children[idx]) tr.children[idx].remove(); });
+    syncTableSizeAttrs(table);
   }
 
   // 删除整张表，并把光标移到表的后一个块（或前一个块）
   function deleteTable(table) {
+    if (typeof deselectTable === 'function') deselectTable();
     const prev = table.previousSibling;
     const next = table.nextSibling;
     table.remove();
@@ -2708,6 +2983,264 @@
     if (e.key === 'Enter') { e.preventDefault(); document.getElementById('td-ok').click(); }
     else if (e.key === 'Escape') { e.preventDefault(); closeTableDialog(); }
   });
+
+  /* ---------- 表格拖拽调整大小 ----------
+   * 点击表格显示浮层：拖动列边界改列宽（相邻列互补，保持总宽）、
+   * 拖动行边界改行高、拖右下角等比调整整表宽度；双击手柄或点「重置尺寸」恢复自适应。
+   * 尺寸记在 table 的 data-kmark-cols / rows / width 上，写回 Markdown 时输出一行尺寸注释。
+   */
+  const TBL_COL_MIN = 48, TBL_ROW_MIN = 28, TBL_MAX = 2400;
+  let selectedTable = null;
+  let tableTools = null;
+  let tableDrag = null;
+
+  function clampSize(v, min, max) { return Math.max(min, Math.min(max, Math.round(v))); }
+
+  function clearTableHandles() {
+    if (tableTools) tableTools.querySelectorAll('.tt-col,.tt-row').forEach(n => n.remove());
+  }
+  function deselectTable() {
+    if (tableDrag) {
+      tableDrag = null;
+      document.body.classList.remove('table-col-resizing', 'table-row-resizing', 'table-size-resizing');
+    }
+    if (selectedTable) { selectedTable.classList.remove('table-selected'); selectedTable = null; }
+    if (tableTools) { tableTools.classList.remove('on'); clearTableHandles(); }
+  }
+  function selectTable(table) {
+    if (!table || !table.isConnected) return;
+    if (typeof deselectImage === 'function') deselectImage();
+    if (typeof deselectAttach === 'function') deselectAttach();
+    if (selectedTable === table) { syncTableTools(); return; }
+    deselectTable();
+    selectedTable = table;
+    table.classList.add('table-selected');
+    syncTableTools();
+  }
+  // 首次拖拽时把当前实际列宽/行高固化下来，避免切换布局时跳动
+  function ensureTableMeasured(table) {
+    if (!table.getAttribute('data-kmark-cols')) {
+      const first = table.querySelector('tr');
+      if (first) {
+        const cols = Array.from(first.children).map(cell =>
+          clampSize(cell.getBoundingClientRect().width, TBL_COL_MIN, TBL_MAX));
+        table.setAttribute('data-kmark-cols', cols.join(','));
+        table.setAttribute('data-kmark-width', String(cols.reduce((a, b) => a + b, 0)));
+      }
+    }
+    if (!table.getAttribute('data-kmark-rows')) {
+      const rows = Array.from(table.querySelectorAll('tr')).map(tr =>
+        clampSize(tr.getBoundingClientRect().height, TBL_ROW_MIN, TBL_MAX));
+      if (rows.length) table.setAttribute('data-kmark-rows', rows.join(','));
+    }
+    applyTableSizes(table);
+  }
+  function writeTableSizes(table, cols, rows) {
+    if (cols) {
+      table.setAttribute('data-kmark-cols', cols.join(','));
+      table.setAttribute('data-kmark-width', String(cols.reduce((a, b) => a + b, 0)));
+    }
+    if (rows) table.setAttribute('data-kmark-rows', rows.join(','));
+    applyTableSizes(table);
+    syncTableTools();
+    markDirty();
+  }
+  function resetTableSizes(table) {
+    if (!table) return;
+    table.removeAttribute('data-kmark-cols');
+    table.removeAttribute('data-kmark-rows');
+    table.removeAttribute('data-kmark-width');
+    table.style.tableLayout = '';
+    table.style.width = '';
+    table.querySelectorAll('tr').forEach(tr => {
+      tr.style.height = '';
+      Array.from(tr.children).forEach(c => { c.style.width = ''; });
+    });
+    syncTableTools();
+    markDirty();
+    toast('已恢复表格默认大小');
+  }
+  // 纯计算：相邻两列/两行互补，夹取到上下限时把差额退回给拖拽侧
+  function computeTableColDrag(start, dx) {
+    const cols = start.cols.slice(), i = start.col;
+    if (i < 0 || i >= cols.length) return cols;
+    if (i === cols.length - 1) {
+      cols[i] = clampSize(cols[i] + dx, TBL_COL_MIN, TBL_MAX);
+    } else {
+      const delta = clampSize(cols[i] + dx, TBL_COL_MIN, TBL_MAX) - cols[i];
+      const next = clampSize(cols[i + 1] - delta, TBL_COL_MIN, TBL_MAX);
+      cols[i] += cols[i + 1] - next;
+      cols[i + 1] = next;
+    }
+    return cols;
+  }
+  function computeTableRowDrag(start, dy) {
+    const rows = start.rows.slice(), i = start.row;
+    if (i < 0 || i >= rows.length) return rows;
+    if (i === rows.length - 1) {
+      rows[i] = clampSize(rows[i] + dy, TBL_ROW_MIN, TBL_MAX);
+    } else {
+      const delta = clampSize(rows[i] + dy, TBL_ROW_MIN, TBL_MAX) - rows[i];
+      const next = clampSize(rows[i + 1] - delta, TBL_ROW_MIN, TBL_MAX);
+      rows[i] += rows[i + 1] - next;
+      rows[i + 1] = next;
+    }
+    return rows;
+  }
+  function computeTableWidthDrag(start, dx) {
+    const oldTotal = start.cols.reduce((a, b) => a + b, 0) || 1;
+    const target = clampSize(oldTotal + dx, start.cols.length * TBL_COL_MIN, TBL_MAX);
+    return start.cols.map(w => clampSize(w * target / oldTotal, TBL_COL_MIN, TBL_MAX));
+  }
+  function syncTableTools() {
+    if (!tableTools) tableTools = document.getElementById('table-tools');
+    if (!tableTools) return;
+    const table = selectedTable;
+    if (!table || !table.isConnected || !table.getClientRects().length) {
+      tableTools.classList.remove('on');
+      return;
+    }
+    const rect = table.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) { tableTools.classList.remove('on'); return; }
+    tableTools.classList.add('on');
+    tableTools.style.left = rect.left + 'px';
+    tableTools.style.top = rect.top + 'px';
+    tableTools.style.width = rect.width + 'px';
+    tableTools.style.height = rect.height + 'px';
+    const trs = Array.from(table.querySelectorAll('tr'));
+    const first = trs[0];
+    let cols, rows;
+    if (tableDrag) {
+      cols = tableTools.querySelectorAll('.tt-col');
+      rows = tableTools.querySelectorAll('.tt-row');
+    } else {
+      clearTableHandles();
+      cols = []; rows = [];
+      if (first) {
+        Array.from(first.children).forEach(function (_, c) {
+          const h = document.createElement('span');
+          h.className = 'tt-col'; h.setAttribute('data-kind', 'col'); h.setAttribute('data-col', String(c));
+          h.title = '拖动调整第 ' + (c + 1) + ' 列宽度（双击恢复默认）';
+          tableTools.appendChild(h); cols.push(h);
+        });
+      }
+      trs.forEach(function (_, r) {
+        const h = document.createElement('span');
+        h.className = 'tt-row'; h.setAttribute('data-kind', 'row'); h.setAttribute('data-row', String(r));
+        h.title = '拖动调整第 ' + (r + 1) + ' 行高度（双击恢复默认）';
+        tableTools.appendChild(h); rows.push(h);
+      });
+    }
+    if (first) {
+      const cells = Array.from(first.children);
+      cols.forEach(function (h, c) {
+        if (!cells[c]) return;
+        h.style.left = (cells[c].getBoundingClientRect().right - rect.left) + 'px';
+        h.style.height = rect.height + 'px';
+      });
+    }
+    trs.forEach(function (tr, r) {
+      if (!rows[r]) return;
+      rows[r].style.top = (tr.getBoundingClientRect().bottom - rect.top) + 'px';
+      rows[r].style.width = rect.width + 'px';
+    });
+    const sz = tableSizeOf(table);
+    const sizeEl = tableTools.querySelector('.tt-size');
+    if (sizeEl) {
+      sizeEl.textContent = sz.cols.length
+        ? '宽 ' + Math.round(rect.width) + 'px · 列 ' + sz.cols.join('/') + ' · 拖动列线/行线调整'
+        : '宽 ' + Math.round(rect.width) + 'px · 拖动单元格右边线/下边线调整';
+    }
+    tableTools.classList.toggle('bar-below', rect.top < 48);
+  }
+  (function initTableTools() {
+    tableTools = document.getElementById('table-tools');
+    if (!tableTools) return;
+    const resetBtn = tableTools.querySelector('.tt-reset');
+    if (resetBtn) resetBtn.addEventListener('click', function (e) {
+      e.preventDefault(); e.stopPropagation(); resetTableSizes(selectedTable);
+    });
+    function startTableDrag(e, table, kind, col, row, handleSel) {
+      e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+      selectTable(table);
+      ensureTableMeasured(table);
+      const sz = tableSizeOf(table);
+      const h = handleSel && tableTools ? tableTools.querySelector(handleSel) : null;
+      tableDrag = {
+        kind: kind, x: e.clientX, y: e.clientY, cols: sz.cols, rows: sz.rows, handle: h,
+        col: col, row: row
+      };
+      if (h) {
+        h.classList.add('tt-dragging');
+        try { h.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+      document.body.classList.add(kind === 'col' ? 'table-col-resizing' : (kind === 'row' ? 'table-row-resizing' : 'table-size-resizing'));
+    }
+    tableTools.addEventListener('pointerdown', function (e) {
+      const h = e.target && e.target.closest ? e.target.closest('.tt-col,.tt-row,.tt-br') : null;
+      if (!h || !selectedTable || e.button !== 0) return;
+      const kind = h.getAttribute('data-kind');
+      const col = parseInt(h.getAttribute('data-col') || '-1', 10);
+      const row = parseInt(h.getAttribute('data-row') || '-1', 10);
+      const sel = kind === 'col' ? '.tt-col[data-col="' + col + '"]'
+                : (kind === 'row' ? '.tt-row[data-row="' + row + '"]' : '.tt-br');
+      startTableDrag(e, selectedTable, kind, col, row, sel);
+    });
+    // 直接拖单元格右边线 / 下边线（无需先点表格）：贴近边界即进入列宽 / 行高拖拽
+    editor.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0 || !e.target || !e.target.closest) return;
+      const cell = e.target.closest('td,th');
+      if (!cell) return;
+      const table = cell.closest('table');
+      if (!table) return;
+      const cr = cell.getBoundingClientRect();
+      const edge = 8;
+      const nearRight = Math.abs(e.clientX - cr.right) <= edge;
+      const nearBottom = Math.abs(e.clientY - cr.bottom) <= edge;
+      if (!nearRight && !nearBottom) return;
+      const kind = nearRight ? 'col' : 'row';
+      const trs = Array.from(table.querySelectorAll('tr'));
+      const col = kind === 'col' ? Array.prototype.indexOf.call(cell.parentElement.children, cell) : -1;
+      const row = kind === 'row' ? trs.indexOf(cell.parentElement) : -1;
+      if (col < 0 && row < 0) return;
+      const sel = kind === 'col' ? '.tt-col[data-col="' + col + '"]' : '.tt-row[data-row="' + row + '"]';
+      startTableDrag(e, table, kind, col, row, sel);
+    });
+    editor.addEventListener('mousemove', function (e) {
+      if (tableDrag || !e.target || !e.target.closest) return;
+      const cell = e.target.closest('td,th');
+      if (!cell) { if (editor.style.cursor) editor.style.cursor = ''; return; }
+      const cr = cell.getBoundingClientRect();
+      const nearRight = Math.abs(e.clientX - cr.right) <= 8;
+      const nearBottom = Math.abs(e.clientY - cr.bottom) <= 8;
+      editor.style.cursor = nearRight ? 'col-resize' : (nearBottom ? 'row-resize' : '');
+    });
+    window.addEventListener('pointermove', function (e) {
+      if (!tableDrag || !selectedTable || !selectedTable.isConnected) return;
+      const dx = e.clientX - tableDrag.x, dy = e.clientY - tableDrag.y;
+      if (tableDrag.kind === 'col') writeTableSizes(selectedTable, computeTableColDrag(tableDrag, dx), null);
+      else if (tableDrag.kind === 'row') writeTableSizes(selectedTable, null, computeTableRowDrag(tableDrag, dy));
+      else if (tableDrag.kind === 'br') writeTableSizes(selectedTable, computeTableWidthDrag(tableDrag, dx), null);
+    });
+    function endDrag() {
+      if (!tableDrag) return;
+      if (tableDrag.handle) tableDrag.handle.classList.remove('tt-dragging');
+      tableDrag = null;
+      editor.style.cursor = '';
+      document.body.classList.remove('table-col-resizing', 'table-row-resizing', 'table-size-resizing');
+      syncTableTools();
+    }
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+    tableTools.addEventListener('dblclick', function (e) {
+      const h = e.target && e.target.closest ? e.target.closest('.tt-col,.tt-row,.tt-br') : null;
+      if (h) { e.preventDefault(); e.stopPropagation(); resetTableSizes(selectedTable); }
+    });
+    const wrap = document.getElementById('editor-wrap');
+    if (wrap) wrap.addEventListener('scroll', function () { if (selectedTable) syncTableTools(); }, { passive: true });
+    window.addEventListener('resize', function () { if (selectedTable) syncTableTools(); });
+  })();
 
   editor.addEventListener('keydown', function (e) {
     if (e.isComposing || e.keyCode === 229) return;
@@ -2983,13 +3516,15 @@
     // 导出件不带编辑器浮层与选中态（图片的显示宽度在 img 的内联 style 里，随节点一起导出）
     const bodyClone = document.body.cloneNode(true);
     bodyClone.querySelectorAll('script').forEach(function (n) { n.remove(); });
-    bodyClone.querySelectorAll('#img-tools').forEach(function (n) { n.remove(); });
-    bodyClone.querySelectorAll('.img-selected').forEach(function (n) { n.classList.remove('img-selected'); });
+    bodyClone.querySelectorAll('#img-tools,#table-tools').forEach(function (n) { n.remove(); });
+    bodyClone.querySelectorAll('.img-selected,.attach-selected,.table-selected').forEach(function (n) {
+      n.classList.remove('img-selected'); n.classList.remove('attach-selected'); n.classList.remove('table-selected');
+    });
     // 导出件固定用浅色「雪昼」主题排版（与编辑器当前明暗无关），只留居中的纸面正文
     return '<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><title>' +
       escapeHtml(currentFile || 'KMark 文档') + '</title><style>' + css +
       '\nbody{overflow:auto;display:block;height:auto;min-height:100vh}' +
-      '#toolbar,#sidebar,#sidebar-resizer,#findbar,#toast,#table-dialog,#table-menu,#info-dialog,#img-tools{display:none!important}' +
+      '#toolbar,#sidebar,#sidebar-resizer,#findbar,#toast,#table-dialog,#table-menu,#info-dialog,#img-tools,#table-tools{display:none!important}' +
       '#editor img.img-selected{outline:none!important}' +
       '#main{display:block;min-height:100vh;background-attachment:fixed}' +
       '#editor-wrap{overflow:visible;padding:28px 20px 56px}' +
@@ -3005,6 +3540,8 @@
     if (!ctrl) {
       if (e.key === 'Escape') {
         if (selectedImg) { deselectImage(); return; }
+        if (selectedAttach) { deselectAttach(); return; }
+        if (typeof deselectTable === 'function' && selectedTable) { deselectTable(); return; }
         const idlg = document.getElementById('info-dialog');
         if (idlg && idlg.classList.contains('on')) { idlg.classList.remove('on'); editor.focus(); return; }
         findbar.classList.remove('on');
@@ -3012,6 +3549,10 @@
       if (selectedImg && selectedImg.isConnected && (e.key === 'Delete' || e.key === 'Backspace')) {
         const t = e.target;
         if (!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'))) { e.preventDefault(); removeSelectedImage(); return; }
+      }
+      if (selectedAttach && selectedAttach.isConnected && (e.key === 'Delete' || e.key === 'Backspace')) {
+        const t = e.target;
+        if (!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'))) { e.preventDefault(); removeSelectedAttach(); return; }
       }
       return;
     }
@@ -3036,6 +3577,7 @@
     if (k === 'n' && !e.shiftKey) { e.preventDefault(); cmdNew(); return; }
     if (k === 'f' && !e.shiftKey) { e.preventDefault(); openFindBar(); return; }
     if (k === 'i' && e.shiftKey) { e.preventDefault(); insertImageCmd(); return; }
+    if (k === 'a' && e.shiftKey) { e.preventDefault(); insertAttachmentCmd(); return; }
   });
 
   /* ============================================================
@@ -3411,6 +3953,7 @@
     ['Ctrl + A', '全选整篇文档'],
     ['Ctrl + F', '查找'],
     ['Ctrl + Shift + I', '插入图片'],
+    ['Ctrl + Shift + A', '挂载附件'],
     ['Ctrl + B', '加粗 / 取消加粗'],
     ['Ctrl + I', '斜体 / 取消斜体'],
     ['Tab', '表格跳格；代码区内缩进 4 空格'],
@@ -3449,7 +3992,7 @@
       '<div class="about-sub">所见即所得 Markdown 编辑器</div></div></div>' +
       '<div class="about-p">用 Rust + WebView2 打造的所见即所得 Markdown 编辑器：点哪改哪，看到的就是排版后的效果。</div>' +
       '<div class="about-meta">内核：Rust 1.99 · tao 0.31 · wry 0.46（WebView2）<br>' +
-      '功能：实时语法转换 · 代码块语法高亮 · GFM 表格 · 图片加载 / 插入 / 拖动缩放 · 文件夹清单 · 导出 HTML / PDF<br>' +
+      '功能：实时语法转换 · 代码块语法高亮 · GFM 表格（可拖拽调整大小）· 图片加载 / 插入 / 拖动缩放 · 附件挂载 · 文件夹清单 · 导出 HTML / PDF<br>' +
       '在线更新：帮助 → 检查更新（下载并校验安装包后自动安装）<br>' +
       '数据目录：%APPDATA%\\KMark<br>' +
       '代码签名：自签名证书 CN=KMark（SHA256）</div>');
@@ -3784,6 +4327,7 @@
       { label: '代码块', run: insertCodeBlockCmd },
       { id: 'btn-table', label: '表格…', run: function () { openTableDialog(); } },
       { id: 'btn-image', label: '图片…', key: 'Ctrl+Shift+I', run: insertImageCmd },
+      { id: 'btn-attachment', label: '附件…', key: 'Ctrl+Shift+A', run: insertAttachmentCmd },
       { label: '水平线', run: insertHorizontalRuleCmd }
     ] },
     { id: 'view', label: '视图', items: [
@@ -4223,6 +4767,118 @@
       editor.innerHTML = '<p><br></p>';
       imgCache.clear();
       imgWaiters.clear(); imgReqInfo.clear();
+
+      // 5e. 附件：Markdown 解析、卡片渲染与无损往返、插入、打开/另存、选中删除
+      const attMd = '[📎 项目报告.pdf](attachments/项目报告.pdf "1.2 KB")';
+      const attHtml = markdownToHtml(attMd);
+      check('附件解析: 生成附件卡片并保留原始路径', attHtml.indexOf('class="attach-card"') !== -1 &&
+            attHtml.indexOf('data-attach-src="attachments/项目报告.pdf"') !== -1 &&
+            attHtml.indexOf('项目报告.pdf') !== -1 && attHtml.indexOf('1.2 KB') !== -1);
+      editor.innerHTML = attHtml;
+      check('附件往返: 保持 Markdown 原始写法', getMarkdown() === attMd, getMarkdown());
+      const acEl = editor.querySelector('.attach-card');
+      check('附件卡片: 显示文件名、大小与打开/另存按钮',
+        acEl.querySelector('.ac-name').textContent === '项目报告.pdf' &&
+        acEl.querySelector('.ac-meta').textContent.indexOf('1.2 KB') !== -1 &&
+        acEl.querySelector('.ac-meta').textContent.indexOf('PDF 文档') !== -1 &&
+        !!acEl.querySelector('.ac-open') && !!acEl.querySelector('.ac-save'));
+      const alog = [];
+      window.__kmarkIpcSpy = function (a, d) { alog.push({ action: a, data: d }); };
+      acEl.querySelector('.ac-open').click();
+      check('附件卡片: 点打开请求宿主打开本地文件', alog.length === 1 && alog[0].action === 'openAttachment' &&
+            alog[0].data.src === 'attachments/项目报告.pdf');
+      alog.length = 0;
+      acEl.querySelector('.ac-save').click();
+      check('附件卡片: 点另存请求宿主保存副本', alog.length === 1 && alog[0].action === 'saveAttachment');
+      alog.length = 0;
+      selectAttach(acEl);
+      check('附件卡片: 选中后高亮', acEl.classList.contains('attach-selected'));
+      const ar2 = document.createRange(); ar2.selectNodeContents(editor); ar2.collapse(true);
+      const as2 = window.getSelection(); as2.removeAllRanges(); as2.addRange(ar2);
+      editor.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Delete' }));
+      check('附件卡片: Delete 删除选中卡片', editor.querySelector('.attach-card') === null);
+      deselectAttach();
+      // 插入附件：在当前段落之后追加卡片段落并保留落点
+      editor.innerHTML = '<p>前文</p>';
+      const arng = document.createRange();
+      arng.selectNodeContents(editor.firstChild); arng.collapse(false);
+      const asel = window.getSelection(); asel.removeAllRanges(); asel.addRange(arng);
+      handlePickedAttachment({ ok: true, src: 'attachments/说明.txt', name: '说明.txt', size: 2048 });
+      check('插入附件: 生成卡片并写回相对路径', getMarkdown().indexOf('[📎 说明.txt](attachments/说明.txt "2.0 KB")') !== -1, getMarkdown());
+      check('插入附件: 卡片后保留空段落落点', editor.children.length >= 2 &&
+            editor.children[editor.children.length - 1].tagName === 'P' &&
+            editor.querySelector('.attach-card[data-attach-src="attachments/说明.txt"]') !== null);
+      window.__kmarkIpcSpy = null;
+      deselectAttach();
+      check('附件导出: 卡片保留下载属性', /class="ac-btn ac-open"[^>]*download=/.test(buildStandaloneHtml()));
+
+      // 5f. 表格拖拽调整大小：尺寸注释解析、往返、列/行/表宽计算与手柄
+      const sizedTblMd = '<!-- kmark-table: cols=140,220,180; rows=36,32; width=540 -->\n\n| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |';
+      editor.innerHTML = markdownToHtml(sizedTblMd);
+      applyTableSizes(editor);
+      const stbl = editor.querySelector('table');
+      check('表格尺寸: 解析尺寸注释并应用固定列宽', !!stbl &&
+            stbl.getAttribute('data-kmark-cols') === '140,220,180' &&
+            stbl.getAttribute('data-kmark-rows') === '36,32' &&
+            stbl.style.tableLayout === 'fixed' && !!stbl.querySelector('th').style.width);
+      check('表格尺寸: 写回 Markdown 保留尺寸注释', getMarkdown().indexOf('<!-- kmark-table: cols=140,220,180; rows=36,32; width=540 -->') !== -1 &&
+            getMarkdown().indexOf('| A | B | C |') !== -1, getMarkdown());
+      check('表格尺寸: 普通表格不带尺寸注释', markdownToHtml('| A | B |\n| --- | --- |\n| 1 | 2 |').indexOf('kmark-table') === -1);
+      const cstart = { cols: [140, 220, 180], rows: [36, 32], col: 0, row: 0 };
+      const c1 = computeTableColDrag(cstart, 40);
+      check('表格列宽: 右拖 40px 本列变宽、相邻列变窄', c1[0] === 180 && c1[1] === 180 && c1[2] === 180);
+      const c2 = computeTableColDrag(cstart, -1000);
+      check('表格列宽: 下限夹取后相邻列吸收余量', c2[0] === TBL_COL_MIN && c2[1] === 220 + (140 - TBL_COL_MIN));
+      const c3 = computeTableColDrag(Object.assign({}, cstart, { col: 2 }), 60);
+      check('表格列宽: 末列右拖改变整表宽度', c3[2] === 240 && c3[0] === 140 && c3[1] === 220);
+      const r1 = computeTableRowDrag(cstart, 10);
+      check('表格行高: 相邻行互补且不低于最小行高', r1[0] === 40 && r1[1] === TBL_ROW_MIN);
+      const w1 = computeTableWidthDrag(cstart, 180);
+      check('表格总宽: 右下角右拖 180px 总宽增加 180px', Math.abs(w1.reduce((a, b) => a + b, 0) - (540 + 180)) <= 2);
+      selectTable(stbl);
+      const ttools = document.getElementById('table-tools');
+      check('表格选中: 浮层显示且带列/行/右下角手柄', stbl.classList.contains('table-selected') &&
+            ttools.classList.contains('on') && ttools.querySelectorAll('.tt-col').length === 3 &&
+            ttools.querySelectorAll('.tt-row').length === 2 && !!ttools.querySelector('.tt-br'));
+      const colHandle = ttools.querySelector('.tt-col[data-col="0"]');
+      colHandle.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 11, clientX: 200, clientY: 100 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 11, clientX: 240, clientY: 100 }));
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 11, clientX: 240, clientY: 100 }));
+      const afterCols = (stbl.getAttribute('data-kmark-cols') || '').split(',').map(Number);
+      check('表格拖动: 手柄右拖 40px 写入新列宽', afterCols[0] === 180 && afterCols[1] === 180 && afterCols[2] === 180,
+            stbl.getAttribute('data-kmark-cols'));
+      check('表格拖动: 保存写回尺寸注释', getMarkdown().indexOf('cols=180,180,180') !== -1, getMarkdown());
+      check('表格导出: 导出 HTML 不含表格浮层', buildStandaloneHtml().indexOf('id="table-tools"') === -1);
+      resetTableSizes(stbl);
+      check('表格重置: 清除尺寸属性并恢复普通 GFM', !stbl.getAttribute('data-kmark-cols') &&
+            getMarkdown().indexOf('kmark-table') === -1, getMarkdown());
+      deselectTable();
+      check('表格取消选中: 浮层隐藏', !ttools.classList.contains('on') && !stbl.classList.contains('table-selected'));
+      // 直接拖单元格右边线 / 下边线（无需先点表格）
+      const ctd = stbl.querySelector('tbody td');
+      const ctdRect = ctd.getBoundingClientRect();
+      const cellBeforeW = ctdRect.width, cellBeforeH = ctdRect.height;
+      ctd.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 12,
+        clientX: ctdRect.right - 2, clientY: ctdRect.top + ctdRect.height / 2 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 12,
+        clientX: ctdRect.right + 18, clientY: ctdRect.top + ctdRect.height / 2 }));
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 12,
+        clientX: ctdRect.right + 18, clientY: ctdRect.top + ctdRect.height / 2 }));
+      const directCols = (stbl.getAttribute('data-kmark-cols') || '').split(',').map(Number);
+      check('表格直接拖动: 单元格右边线右拖 20px 改变列宽',
+        Math.abs((directCols[0] - cellBeforeW) - 20) <= 2, cellBeforeW + ' -> ' + directCols[0]);
+      const ctdRect2 = ctd.getBoundingClientRect();
+      ctd.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 13,
+        clientX: ctdRect2.left + ctdRect2.width / 2, clientY: ctdRect2.bottom - 2 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 13,
+        clientX: ctdRect2.left + ctdRect2.width / 2, clientY: ctdRect2.bottom + 18 }));
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 13,
+        clientX: ctdRect2.left + ctdRect2.width / 2, clientY: ctdRect2.bottom + 18 }));
+      const directRows = (stbl.getAttribute('data-kmark-rows') || '').split(',').map(Number);
+      check('表格直接拖动: 单元格下边线下拖 20px 改变行高',
+        Math.abs((directRows[1] - cellBeforeH) - 20) <= 2, cellBeforeH + ' -> ' + directRows[1]);
+      deselectTable();
+      editor.innerHTML = '<p><br></p>';
 
       // 6. 输入规则：行首 "# " 变标题
       editor.innerHTML = '<p>### </p>';

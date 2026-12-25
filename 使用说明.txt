@@ -1,4 +1,4 @@
-﻿KMark 1.4.0 — 所见即所得 Markdown 编辑器
+﻿KMark 1.5.0 — 所见即所得 Markdown 编辑器
 ==========================================
 
 【这是什么程序】
@@ -25,7 +25,7 @@ Edge 运行时，无需单独安装）。编辑器是 contenteditable 富文本�
    和设置复制到新目录，原有内容不丢。
 
 【安装程序（Setup）】
-KMark-1.4.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包，外加 KMark 安装外壳，带 KMark 数字签名）：
+KMark-1.5.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包，外加 KMark 安装外壳，带 KMark 数字签名）：
 1. 在「文件资源管理器」里双击运行，会先弹一次管理员确认（UAC），点「是」后进入向导。
    （外壳启动时会启用「还原 / 备份」特权，把内嵌的安装程序释放到 %LOCALAPPDATA%\KMark\Setup
    再以相同参数运行，安装结束后自动清理；这样在临时目录受限的电脑上也不会出现
@@ -43,7 +43,7 @@ KMark-1.4.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
    卸载默认保留 %APPDATA%\KMark 里的草稿与设置，交互式卸载会询问是否一并删除；
    安装目录里的 THIRD-PARTY-NOTICES.txt 为随程序分发的第三方组件许可声明。
 7. 静默安装（批量部署，请在管理员命令行中运行）：
-   KMark-1.4.0-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="安装目录"]
+   KMark-1.5.0-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="安装目录"]
    静默卸载："C:\Program Files\KMark\Uninstall.exe" /VERYSILENT /SUPPRESSMSGBOXES
 8. 如果安全软件拦截导致弹出「无法释放安装程序」之类的提示，可暂时关闭安全软件后重试，
    或直接使用绿色版：把 KMark.exe 复制到任意文件夹双击即可运行，功能与安装版完全相同。
@@ -159,6 +159,11 @@ KMark-1.4.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
   - 右键单元格弹出表格菜单：在下方插入行、在右侧插入列、删除当前
     行、删除当前列、删除整张表格
   - 表格保存为 GFM 管道表格，空单元格写出为空白，打开时自动还原
+  - 拖动调整列宽与行高：可直接把鼠标移到单元格右边线或下边线（光标变成
+    双向箭头）按住拖动，也可先点一下表格，再拖浮层上的列线 / 行线；
+    相邻列宽（行高）互补，整表宽度基本不变；拖表格右下角圆点等比调整整表宽度；
+    双击手柄或点「重置尺寸」恢复自适应；调整结果写入表格前一行尺寸注释，
+    保存 .md 后重新打开仍保持列宽与行高
 · 全文连续编辑：光标可跨段落移动，框选可跨样式，Delete/Backspace
   直接删除选区；段落、列表、标题、引用之间回车/退格自动衔接
 · 段落回车不继承行内格式：在粗体、斜体、行内代码末尾或中间按回车，
@@ -248,6 +253,16 @@ KMark-1.4.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
   仍失败则弹出提示框，并把原因写入 %APPDATA%\KMark\startup.log，
   不再静默退出
 
+· 文档附件：
+  - 菜单「格式 → 附件…」（Ctrl+Shift+A）选择任意文件，或把文件直接拖进
+    编辑区，即可在当前光标处挂载附件卡片；附件会复制到文档同目录的
+    attachments/ 下，避免原文件移动或删除后失效
+  - 附件卡片显示文件名与大小，提供「打开」「另存」按钮；双击卡片用
+    系统默认程序打开；选中卡片后按 Esc 取消选中，按 Delete / Backspace 删除
+  - 附件以 Markdown 链接形式保存：[📎 文件名.ext](attachments/文件名.ext 大小)，
+    用其他 Markdown 编辑器也能识别，打开本文档时自动还原为卡片
+  - 导出 HTML 时，20 MB 以内的附件会一并内嵌进导出文件，方便单文件分享
+
 【快捷键】
   Ctrl + N          新建
   Ctrl + O          打开
@@ -255,6 +270,7 @@ KMark-1.4.0-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
   Ctrl + Shift + S  另存为
   Ctrl + F          打开查找栏
   Ctrl + Shift + I  插入图片
+  Ctrl + Shift + A  插入附件
   Ctrl + A          全选整篇文档（含代码块与表格），可直接删除或覆盖输入
   Ctrl + B          加粗 / 取消加粗（光标在粗体内则退出粗体）
   Ctrl + I          斜体 / 取消斜体（光标在斜体内则退出斜体）

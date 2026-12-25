@@ -35,7 +35,8 @@ KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它�
 
 - 代码块语法高亮：支持 rust、python、javascript/typescript、go、c/c++、java、c#、json、sql、html/css、yaml、toml、ini、bash、markdown 等，可手选语言或留空自动识别；顶部语言栏点选切换
 - 代码块底部提供「＋ 在代码块下方插入段落」，代码块内按 `Esc` / `Ctrl+Enter` 也可跳到下方新段落
-- 表格：菜单「格式 → 表格…」生成 GFM 表格，单元格直接编辑，`Tab` / `Shift+Tab` 跳格、末格 `Tab` 自动补行，右键增删行列与整表
+- 表格：菜单「格式 → 表格…」生成 GFM 表格，单元格直接编辑，`Tab` / `Shift+Tab` 跳格、末格 `Tab` 自动补行，右键增删行列与整表；拖动单元格右边线 / 下边线（或先点表格再拖浮层列线 / 行线）即可调整列宽与行高，拖右下角圆点等比调整整表宽度，双击手柄或点「重置尺寸」恢复自适应，尺寸写入 Markdown 注释可往返保留
+- 文档附件：菜单「格式 → 附件…」（`Ctrl+Shift+A`）或把文件直接拖进编辑区，在当前光标处挂载附件卡片；附件自动复制到文档同目录 `attachments/`，卡片提供「打开」「另存」按钮，以标准 Markdown 链接保存，导出 HTML 时 20 MB 以内附件一并内嵌
 
 **文档与界面**
 
@@ -53,8 +54,8 @@ KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它�
 
 | 文件 | 说明 |
 |---|---|
-| `KMark-1.4.0-win-x64-Setup.exe` | Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：默认装到 `C:\Program Files\KMark`，创建快捷方式，登记 `.md` / `.markdown` 的「打开方式」，登记到「设置 → 应用」，缺失 WebView2 时引导安装 |
-| `KMark-1.4.0-win-x64.zip` | 绿色版压缩包：解压后双击 `KMark.exe` 即可运行，无需安装 |
+| `KMark-1.5.0-win-x64-Setup.exe` | Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：默认装到 `C:\Program Files\KMark`，创建快捷方式，登记 `.md` / `.markdown` 的「打开方式」，登记到「设置 → 应用」，缺失 WebView2 时引导安装 |
+| `KMark-1.5.0-win-x64.zip` | 绿色版压缩包：解压后双击 `KMark.exe` 即可运行，无需安装 |
 | `KMark-CodeSign.cer` / `安装证书.bat` | KMark 自签名代码签名证书及一键导入脚本（可减少 SmartScreen 提示） |
 
 **系统要求**：Windows 10 / 11 x64，系统需有 Microsoft Edge WebView2 运行时（Windows 11 及较新的 Windows 10 已自带）。
@@ -73,6 +74,7 @@ KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它�
 | `Ctrl + Shift + S` | 另存为 |
 | `Ctrl + F` | 打开查找栏 |
 | `Ctrl + Shift + I` | 插入图片 |
+| `Ctrl + Shift + A` | 插入附件 |
 | `Ctrl + A` | 全选整篇文档（含代码块与表格） |
 | `Ctrl + B` | 加粗 / 取消加粗（光标在粗体内则退出粗体） |
 | `Ctrl + I` | 斜体 / 取消斜体 |
@@ -103,7 +105,7 @@ cargo build --release
 bash installer/build-inno.sh
 ```
 
-输出为 `installer/out/KMark-1.4.0-win-x64-Setup.exe`（Inno Setup 内层安装程序）。脚本只打包本地已构建的 `target/release/kmark.exe`，不会自动编译或签名（签名需自备证书与 `signtool`）。
+输出为 `installer/out/KMark-1.5.0-win-x64-Setup.exe`（Inno Setup 内层安装程序）。脚本只打包本地已构建的 `target/release/kmark.exe`，不会自动编译或签名（签名需自备证书与 `signtool`）。
 
 4. 用 `signtool` 签名内层安装程序后，再包一层外壳（`installer/wrapper`，Rust 小工程，需 Rust 工具链）：
 
@@ -111,7 +113,7 @@ bash installer/build-inno.sh
 bash installer/build-wrapper.sh
 ```
 
-外壳会把已签名的内层安装程序内嵌进自身（内层副本保留在 `installer/out/core/`），输出覆盖 `installer/out/KMark-1.4.0-win-x64-Setup.exe`，**交付前需再次对输出的外壳签名**。
+外壳会把已签名的内层安装程序内嵌进自身（内层副本保留在 `installer/out/core/`），输出覆盖 `installer/out/KMark-1.5.0-win-x64-Setup.exe`，**交付前需再次对输出的外壳签名**。
 
 > 为什么需要外壳：Inno Setup 7 的外层加载器（SetupLdr）启动时要在 `%TEMP%` 下创建「受保护临时目录」`is-XXXXXXXXXX.tmp`，这要求进程令牌里的 `SeRestorePrivilege` / `SeBackupPrivilege` 处于**已启用**状态；普通双击启动的进程（无论是否经过 UAC 提权）这两个特权默认都是禁用的，会直接报「安装程序无法创建目录 …is-*.tmp。错误 5: 拒绝访问。」并退出。外壳以管理员清单启动，显式启用这些特权后把内嵌的内层安装程序释放到 `%LOCALAPPDATA%\KMark\Setup`（失败时依次尝试 `%APPDATA%\KMark\Setup`、安装包同目录、`%TEMP%\KMarkSetup`），原样透传命令行参数（如在线更新用的 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1`）、等待其结束、清理临时文件并返回退出码。设置环境变量 `KMARK_SETUP_TRACE=<日志文件路径>` 可让外壳输出诊断日志。
 

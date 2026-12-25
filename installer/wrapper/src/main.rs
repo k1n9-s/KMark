@@ -18,7 +18,7 @@
 //!      启动它并等待其结束；
 //!   4. 内层退出后清理释放出来的文件，并把退出码原样返回。
 //!
-//! 这样用户双击 `KMark-1.4.0-win-x64-Setup.exe` 看到的就是正常的安装向导；
+//! 这样用户双击 `KMark-1.5.0-win-x64-Setup.exe` 看到的就是正常的安装向导；
 //! 在线更新静默调用（/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1）同样适用。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -36,8 +36,8 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 /// 内嵌的 Inno Setup 安装程序（已签名）
-const INNER: &[u8] = include_bytes!("../payload/KMark-1.4.0-win-x64-Setup.exe");
-const INNER_NAME: &str = "KMark-1.4.0-win-x64-Setup.exe";
+const INNER: &[u8] = include_bytes!("../payload/KMark-1.5.0-win-x64-Setup.exe");
+const INNER_NAME: &str = "KMark-1.5.0-win-x64-Setup.exe";
 
 /// 可选的诊断日志：设置环境变量 KMARK_SETUP_TRACE 指向一个文件路径时，把关键步骤追加写入该文件。
 /// 正常使用不产生任何日志文件。
