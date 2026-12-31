@@ -27,6 +27,7 @@ KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它�
 - 所见即所得输入规则：行首 `# `、`- `、`1. `、`> `、```` ``` ````、`---` 即时转换；行内 `**粗体**`、`*斜体*`、`~~删除线~~`、`` `行内代码` `` 即时生效
 - 全文连续编辑：光标可跨段落移动、框选可跨样式删除；段落回车不继承粗体/斜体/行内代码格式，引用内回车留在引用、空行再回车退出
 - 光标直接点选 → 编辑，不进入源码模式；`Ctrl+A` 全选删除后回到干净的单空段落
+- 智能粘贴（保留格式）：从网页、Word / WPS、Excel 或其它编辑器复制的内容，粘贴时自动还原为可编辑元素（标题、段落、粗体 / 斜体 / 删除线、行内代码、链接、有序 / 无序 / 任务列表、引用、代码块、表格、图片与附件卡片）；直接复制 Markdown 源码（如 `## 标题`、`**粗体**`、`- 列表项`、GFM 表格）粘贴也按 Markdown 解析成对应格式；网页 / Word 的内联样式折算为语义格式，脚本、事件属性与 `javascript:` 链接会被过滤；在段落中间粘贴整块内容会在光标处自动分段插入，一次粘贴可按 `Ctrl+Z` 一次撤销；光标在表格单元格或代码块内时仍按纯文本粘贴
 - 图片：支持标准 Markdown 图片语法 `![说明](地址)`（可带标题、尖括号或 `%20` 空格路径），地址可为相对当前文档目录的路径、绝对路径、`file:///`、`http(s)://` 或 `data:` URL；本地图片直接渲染并随纸面宽度自适应，保存时仍写回原始路径；缺失或加载失败显示带路径与原因的占位块；菜单「格式 → 图片…」（`Ctrl+Shift+I`）选择本地图片插入，文档目录内自动写相对路径
 - 图片缩放：点击图片选中后出现 8 个缩放手柄（四角 + 四边）与尺寸条，拖动即可按原始宽高比调整显示大小（最小 32px、最大不超过纸面宽度，接近原宽自动吸附 100%，尺寸条「重置」或双击手柄恢复原大小）；调整后的图片保存为标准 HTML `<img ... width="562">`，读回按该宽度显示，未调整的仍写 `![说明](地址)`；也兼容已有的 `<img width>` / `<img style="width:...">` 写法；选中后 `Esc` 取消、`Delete` / `Backspace` 删除
 - 图片预览：双击编辑区里的图片（或点击选中浮层上的「查看大图」）弹出独立预览窗口展示完整图片——窗口大小按图片比例自适应（超大图自动缩到 1280×900 内、小图保持 100%），默认「适应窗口」完整显示且不被工具栏遮挡；滚轮以指针为中心缩放（2%~1600%）、按住拖动平移、双击画面在「适应窗口」与 100% 间切换，工具栏提供缩小 / 百分比 / 放大 / 适应窗口 / 1:1 / 关闭，键盘 `+` `-` `0` `1` 与方向键可用、`Esc` 关闭；预览窗口跟随深色 / 浅色主题，透明图衬淡棋盘格；可同时打开多个预览窗口，关闭主窗口时一并退出
@@ -54,8 +55,8 @@ KMark 是一款用 **Rust + WebView2** 编写的桌面 Markdown 编辑器。它�
 
 | 文件 | 说明 |
 |---|---|
-| `KMark-1.5.1-win-x64-Setup.exe` | Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：默认装到 `C:\Program Files\KMark`，创建快捷方式，登记 `.md` / `.markdown` 的「打开方式」，登记到「设置 → 应用」，缺失 WebView2 时引导安装 |
-| `KMark-1.5.1-win-x64.zip` | 绿色版压缩包：解压后双击 `KMark.exe` 即可运行，无需安装 |
+| `KMark-1.5.2-win-x64-Setup.exe` | Windows 安装程序（Inno Setup 打包，带 KMark 数字签名）：默认装到 `C:\Program Files\KMark`，创建快捷方式，登记 `.md` / `.markdown` 的「打开方式」，登记到「设置 → 应用」，缺失 WebView2 时引导安装 |
+| `KMark-1.5.2-win-x64.zip` | 绿色版压缩包：解压后双击 `KMark.exe` 即可运行，无需安装 |
 | `KMark-CodeSign.cer` / `安装证书.bat` | KMark 自签名代码签名证书及一键导入脚本（可减少 SmartScreen 提示） |
 
 **系统要求**：Windows 10 / 11 x64，系统需有 Microsoft Edge WebView2 运行时（Windows 11 及较新的 Windows 10 已自带）。
@@ -105,7 +106,7 @@ cargo build --release
 bash installer/build-inno.sh
 ```
 
-输出为 `installer/out/KMark-1.5.1-win-x64-Setup.exe`（Inno Setup 内层安装程序）。脚本只打包本地已构建的 `target/release/kmark.exe`，不会自动编译或签名（签名需自备证书与 `signtool`）。
+输出为 `installer/out/KMark-1.5.2-win-x64-Setup.exe`（Inno Setup 内层安装程序）。脚本只打包本地已构建的 `target/release/kmark.exe`，不会自动编译或签名（签名需自备证书与 `signtool`）。
 
 4. 用 `signtool` 签名内层安装程序后，再包一层外壳（`installer/wrapper`，Rust 小工程，需 Rust 工具链）：
 
@@ -113,7 +114,7 @@ bash installer/build-inno.sh
 bash installer/build-wrapper.sh
 ```
 
-外壳会把已签名的内层安装程序内嵌进自身（内层副本保留在 `installer/out/core/`），输出覆盖 `installer/out/KMark-1.5.1-win-x64-Setup.exe`，**交付前需再次对输出的外壳签名**。
+外壳会把已签名的内层安装程序内嵌进自身（内层副本保留在 `installer/out/core/`），输出覆盖 `installer/out/KMark-1.5.2-win-x64-Setup.exe`，**交付前需再次对输出的外壳签名**。
 
 > 为什么需要外壳：Inno Setup 7 的外层加载器（SetupLdr）启动时要在 `%TEMP%` 下创建「受保护临时目录」`is-XXXXXXXXXX.tmp`，这要求进程令牌里的 `SeRestorePrivilege` / `SeBackupPrivilege` 处于**已启用**状态；普通双击启动的进程（无论是否经过 UAC 提权）这两个特权默认都是禁用的，会直接报「安装程序无法创建目录 …is-*.tmp。错误 5: 拒绝访问。」并退出。外壳以管理员清单启动，显式启用这些特权后把内嵌的内层安装程序释放到 `%LOCALAPPDATA%\KMark\Setup`（失败时依次尝试 `%APPDATA%\KMark\Setup`、安装包同目录、`%TEMP%\KMarkSetup`），原样透传命令行参数（如在线更新用的 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1`）、等待其结束、清理临时文件并返回退出码。设置环境变量 `KMARK_SETUP_TRACE=<日志文件路径>` 可让外壳输出诊断日志。
 

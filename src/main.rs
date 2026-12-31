@@ -1786,21 +1786,24 @@ fn handle_message(
                 // 同名冲突会自动改名并同步改写正文引用
                 match materialize_pending_attachments(md, &p) {
                     Ok((final_md, renames)) => {
-                        if std::fs::write(&p, &final_md).is_ok() {
-                            clear_pending_attachments();
-                            let mut s = st.borrow_mut();
-                            s.file = Some(p.clone());
-                            s.dirty = false;
-                            set_title(wv, &s);
-                            let mut payload = json!({ "file": p.to_string_lossy() });
-                            if !renames.is_empty() {
-                                let list: Vec<Value> = renames.iter()
-                                    .map(|(from, to)| json!({ "from": from, "to": to })).collect();
-                                payload["renames"] = json!(list);
+                        match std::fs::write(&p, &final_md) {
+                            Ok(()) => {
+                                clear_pending_attachments();
+                                let mut s = st.borrow_mut();
+                                s.file = Some(p.clone());
+                                s.dirty = false;
+                                set_title(wv, &s);
+                                let mut payload = json!({ "file": p.to_string_lossy() });
+                                if !renames.is_empty() {
+                                    let list: Vec<Value> = renames.iter()
+                                        .map(|(from, to)| json!({ "from": from, "to": to })).collect();
+                                    payload["renames"] = json!(list);
+                                }
+                                reply(wv, "saved", payload);
                             }
-                            reply(wv, "saved", payload);
-                        } else {
-                            reply(wv, "toast", json!("保存失败：无法写入文件"));
+                            Err(e) => {
+                                reply(wv, "toast", json!(format!("保存失败：无法写入文件（{}）：{}", p.display(), e)));
+                            }
                         }
                     }
                     Err(msg) => { reply(wv, "toast", json!(format!("保存失败：{}", msg))); }

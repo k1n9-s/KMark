@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "kmark-setup-wrapper"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "embed-resource",
  "windows",

@@ -18,7 +18,7 @@
   let dirty = false;
   let toastTimer = null;
   let currentFile = '';
-  let appVersion = '1.5.1';
+  let appVersion = '1.5.2';
   let isComposing = false;
 
   // 代码区把空白也按原样渲染（pre 默认会丢行尾空格；pre-wrap 可自动折行）
@@ -1511,14 +1511,624 @@
       if (md) card.setAttribute('data-md-text', md.replace('](' + cur, '](' + next));
     });
   }
-  // 粘贴分流：剪贴板是文件 → 宿主按路径挂载；是附件卡片 Markdown → 宿主带入附件后生成卡片；其余按纯文本
-  function routePastedContent(hasFiles, text) {
+  /* ---------- 格式化粘贴：Markdown 文本 / 富文本 HTML -> 编辑器块 ----------
+   * 粘贴的纯文本若含 Markdown 语法（## 标题、**粗体**、- 列表、代码块、表格…），
+   * 或被复制的 HTML 带有格式（标题、粗体、链接、列表、表格…），就按格式还原成编辑器里的块；
+   * 普通文本仍按纯文本插入；代码区与表格单元格维持原样（只粘纯文本）。
+   */
+  const PASTE_BLOCK_TAGS = new Set(['p','div','h1','h2','h3','h4','h5','h6','ul','ol','li','blockquote','pre',
+    'table','thead','tbody','tfoot','tr','td','th','hr','section','article','main','header','footer',
+    'aside','nav','figure','figcaption','address','dl','dt','dd','center','form','fieldset']);
+
+  // 纯文本是否带 KMark 支持的 Markdown 语法（只认编辑器能还原的写法，避免误伤普通文本）
+  function looksLikeMarkdown(text) {
+    const s = String(text || '').replace(/\r\n?/g, '\n');
+    if (!s.trim()) return false;
+    const lines = s.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      if (/^\s{0,3}#{1,6}\s+\S/.test(ln)) return true;
+      if (/^\s{0,3}>\s?\S/.test(ln)) return true;
+      if (/^\s{0,3}[-*+]\s+\[[ xX]\]\s+\S/.test(ln)) return true;
+      if (/^\s{0,3}[-*+]\s+\S/.test(ln)) return true;
+      if (/^\s{0,3}\d+\.\s+\S/.test(ln)) return true;
+      if (/^\s*```/.test(ln)) return true;
+      if (/^\s{0,3}(---+|\*\*\*+|___+)\s*$/.test(ln)) return true;
+      if (/^\s*\|.*\|\s*$/.test(ln) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) return true;
+    }
+    if (/\*\*[^*\n]+\*\*/.test(s)) return true;
+    if (/~~[^~\n]+~~/.test(s)) return true;
+    if (/`[^`\n]+`/.test(s)) return true;
+    if (/!?\[[^\]\n]+\]\([^)\n]+\)/.test(s)) return true;
+    if (/(^|[^*\w])\*[^*\s*][^*\n]*\*([^*\w]|$)/.test(s)) return true;
+    return false;
+  }
+
+  // Markdown 文本 -> 顶层块节点（复用 markdownToHtml 解析，保证与打开文件时的 DOM 结构一致）
+  function markdownNodesOf(text) {
+    const holder = document.createElement('div');
+    holder.innerHTML = markdownToHtml(String(text || '').replace(/\r\n?/g, '\n'));
+    const out = [];
+    Array.from(holder.childNodes).forEach(function (n) {
+      if (n.nodeType === Node.TEXT_NODE) {
+        if (n.nodeValue.trim() !== '') {
+          const p = document.createElement('p');
+          p.textContent = n.nodeValue;
+          out.push(p);
+        }
+      } else if (n.nodeType === Node.ELEMENT_NODE) out.push(n);
+    });
+    return out;
+  }
+
+  function pasteBlockHasContent(el) {
+    if (!el) return false;
+    const txt = String(el.textContent || '').replace(/\u200b/g, '').trim();
+    return txt !== '' || !!el.querySelector('img,.img-fallback,.attach-card');
+  }
+
+  // 清洗后的 HTML 节点是否真的带格式（决定优先走 HTML 还是退回按 Markdown 文本解析）
+  function nodesHaveFormatting(nodes) {
+    if (!nodes || !nodes.length) return false;
+    if (nodes.length > 1) return true;
+    const only = nodes[0];
+    if (only.nodeType !== Node.ELEMENT_NODE || only.tagName !== 'P') return true;
+    return !!only.querySelector('strong,em,del,code,a,img');
+  }
+
+  function inlineStyleFlags(el) {
+    const out = {};
+    let s = '';
+    try { s = String(el.getAttribute('style') || '').toLowerCase(); } catch (_) { return out; }
+    if (!s) return out;
+    const fw = /font-weight\s*:\s*([^;]+)/.exec(s);
+    if (fw) {
+      const v = fw[1].trim();
+      if (v === 'bold' || v === 'bolder' || /^[6-9]00$/.test(v)) out.bold = true;
+      else if (v === 'normal' || v === 'lighter' || /^[1-4]00$/.test(v)) out.bold = false;
+    }
+    if (/font-style\s*:\s*(italic|oblique)/.test(s)) out.italic = true;
+    if (/text-decoration[^;]*line-through/.test(s)) out.strike = true;
+    return out;
+  }
+  function sanitizePastedHref(href) {
+    const h = String(href || '').trim();
+    if (!h) return '';
+    if (/^(https?:|mailto:|tel:|#)/i.test(h)) return h;
+    if (h.startsWith('//')) return 'https:' + h;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(h)) return '';
+    return h;
+  }
+  function sanitizePastedImg(el) {
+    const mdSrc = String(el.getAttribute('data-md-src') || '').trim();
+    const rawSrc = String(el.getAttribute('src') || '').trim();
+    let src = '';
+    if (mdSrc) {
+      if (/^(https?:|data:image\/)/i.test(mdSrc) || !/^[a-z][a-z0-9+.-]*:/i.test(mdSrc)) src = mdSrc;
+    } else if (/^(https?:|data:image\/)/i.test(rawSrc)) src = rawSrc;
+    if (!src) return null;
+    const alt = el.getAttribute('data-md-alt') || el.getAttribute('alt') || '';
+    const img = document.createElement('img');
+    img.setAttribute('alt', alt);
+    img.setAttribute('data-md-alt', alt);
+    img.setAttribute('data-md-src', src);
+    const title = el.getAttribute('data-md-title') || el.getAttribute('title') || '';
+    if (title) img.setAttribute('data-md-title', title);
+    const w = parseImgWidthAttr({ width: el.getAttribute('data-md-width') || el.getAttribute('width') || '', style: el.getAttribute('style') || '' });
+    if (w) img.setAttribute('data-md-width', w);
+    return img;
+  }
+  function attachMdFromCardEl(el) {
+    const direct = el.getAttribute('data-md-text') || '';
+    if (direct) return direct;
+    const nm = el.getAttribute('data-attach-name') || '';
+    const sr = el.getAttribute('data-attach-src') || '';
+    const sz = el.getAttribute('data-attach-size') || '';
+    return (nm && sr) ? ('[📎 ' + nm + '](' + sr + (sz ? ' "' + sz + '"' : '') + ')') : '';
+  }
+  // 行内清洗：只保留 KMark 支持的强调 / 行内代码 / 链接 / 图片 / 附件卡片；样式化的 span 折算成语义标签
+  function sanitizePastedInline(src, target, fmt) {
+    fmt = fmt || { bold: false, italic: false, strike: false };
+    Array.from(src.childNodes).forEach(function (node) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const t = String(node.nodeValue || '').replace(/\u200b/g, '').replace(/\s+/g, ' ');
+        if (t) target.appendChild(document.createTextNode(t));
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node;
+      const tag = el.tagName.toLowerCase();
+      if (/^(script|style|noscript|template|meta|link|title|head|svg|canvas|iframe|object|embed|video|audio|input|select|textarea|button)$/.test(tag)) return;
+      if (el.classList && (el.classList.contains('code-hl') || el.classList.contains('img-fallback'))) return;
+      if (el.classList && el.classList.contains('attach-card')) {
+        const md = attachMdFromCardEl(el);
+        if (md && parseAttachMd(md)) {
+          const holder = document.createElement('span');
+          holder.innerHTML = inline(md);
+          const card = holder.querySelector('.attach-card');
+          if (card) { target.appendChild(card); return; }
+        }
+        if (md) target.appendChild(document.createTextNode(md));
+        return;
+      }
+      if (tag === 'br') { target.appendChild(document.createElement('br')); return; }
+      if (tag === 'img') {
+        const img = sanitizePastedImg(el);
+        if (img) target.appendChild(img);
+        return;
+      }
+      if (tag === 'code' || tag === 'kbd' || tag === 'samp' || tag === 'tt') {
+        const text = String(el.textContent || '').replace(/\u200b/g, '');
+        if (text) {
+          const c = document.createElement('code');
+          c.textContent = text;
+          target.appendChild(c);
+        }
+        return;
+      }
+      if (tag === 'a') {
+        const href = sanitizePastedHref(el.getAttribute('href'));
+        const a = document.createElement(href ? 'a' : 'span');
+        if (href) a.setAttribute('href', href);
+        sanitizePastedInline(el, a, fmt);
+        if (a.childNodes.length) target.appendChild(a);
+        return;
+      }
+      const st = inlineStyleFlags(el);
+      let bold = /^(b|strong)$/.test(tag) ? true : undefined;
+      let italic = /^(em|i)$/.test(tag) ? true : undefined;
+      let strike = /^(del|s|strike)$/.test(tag) ? true : undefined;
+      if (st.bold !== undefined) bold = st.bold;
+      if (st.italic) italic = true;
+      if (st.strike) strike = true;
+      // 行内上下文里遇到块标签（表格单元格里的 <p>、嵌套 <div> 等）：展开为行内内容，块与块之间补 <br>
+      if (PASTE_BLOCK_TAGS.has(tag)) {
+        sanitizePastedInline(el, target, fmt);
+        if (el.nextElementSibling) target.appendChild(document.createElement('br'));
+        return;
+      }
+      const wraps = [];
+      if (bold === true && !fmt.bold) wraps.push('strong');
+      if (italic === true && !fmt.italic) wraps.push('em');
+      if (strike === true && !fmt.strike) wraps.push('del');
+      const nextFmt = { bold: fmt.bold || bold === true, italic: fmt.italic || italic === true, strike: fmt.strike || strike === true };
+      let host = target, outer = null;
+      if (wraps.length) {
+        outer = document.createElement(wraps[0]);
+        let cur = outer;
+        for (let i = 1; i < wraps.length; i++) { const w = document.createElement(wraps[i]); cur.appendChild(w); cur = w; }
+        host = cur;
+      }
+      sanitizePastedInline(el, host, nextFmt);
+      if (outer && outer.childNodes.length) target.appendChild(outer);
+    });
+  }
+  function trimInlineEdges(el) {
+    if (!el) return;
+    let i = 0;
+    while (i < el.childNodes.length) {
+      const n = el.childNodes[i];
+      if (n.nodeType !== Node.TEXT_NODE) break;
+      n.nodeValue = n.nodeValue.replace(/^[\s\u200b]+/, '');
+      if (n.nodeValue === '') { n.remove(); continue; }
+      break;
+    }
+    // 任务列表的 checkbox 在首位：跳过它再修剪一次行首空白
+    if (el.firstChild && el.firstChild.nodeType === Node.ELEMENT_NODE && el.firstChild.tagName === 'INPUT') {
+      const nx = el.firstChild.nextSibling;
+      if (nx && nx.nodeType === Node.TEXT_NODE) {
+        nx.nodeValue = nx.nodeValue.replace(/^[\s\u200b]+/, '');
+        if (nx.nodeValue === '') nx.remove();
+      }
+    }
+    let j = el.childNodes.length - 1;
+    while (j >= 0) {
+      const n = el.childNodes[j];
+      if (n.nodeType !== Node.TEXT_NODE) break;
+      n.nodeValue = n.nodeValue.replace(/[\s\u200b]+$/, '');
+      if (n.nodeValue === '') { n.remove(); j--; continue; }
+      break;
+    }
+  }
+  function containerHasBlockChild(el) {
+    const kids = Array.from(el.children || []);
+    for (let i = 0; i < kids.length; i++) {
+      if (PASTE_BLOCK_TAGS.has(kids[i].tagName.toLowerCase())) return true;
+    }
+    return false;
+  }
+  function collectPastedListItems(el, list) {
+    Array.from(el.children || []).forEach(function (li) {
+      const tg = li.tagName.toLowerCase();
+      if (tg !== 'li') {
+        if (tg === 'ul' || tg === 'ol') collectPastedListItems(li, list);
+        return;
+      }
+      let checkbox = null;
+      Array.from(li.children).forEach(function (c) {
+        if (!checkbox && c.tagName === 'INPUT' && (c.getAttribute('type') || '').toLowerCase() === 'checkbox') checkbox = c;
+      });
+      const frag = document.createDocumentFragment();
+      Array.from(li.childNodes).forEach(function (c) {
+        if (c.nodeType === Node.ELEMENT_NODE) {
+          const ct = c.tagName.toLowerCase();
+          if (ct === 'ul' || ct === 'ol') return;
+          if (ct === 'input' && (c.getAttribute('type') || '').toLowerCase() === 'checkbox') return;
+        }
+        frag.appendChild(c.cloneNode(true));
+      });
+      const item = document.createElement('li');
+      if (checkbox) {
+        item.className = 'task';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        if (checkbox.checked || checkbox.hasAttribute('checked')) cb.setAttribute('checked', '');
+        item.appendChild(cb);
+      }
+      sanitizePastedInline(frag, item, {});
+      trimInlineEdges(item);
+      if (pasteBlockHasContent(item) || checkbox) list.appendChild(item);
+      // 嵌套列表拍平成同级项（KMark 的 Markdown 列表只支持单层）
+      Array.from(li.children).forEach(function (c) {
+        const ct = c.tagName.toLowerCase();
+        if (ct === 'ul' || ct === 'ol') collectPastedListItems(c, list);
+      });
+    });
+  }
+  function sanitizePastedTable(el) {
+    const srcRows = [];
+    (function collect(node) {
+      Array.from(node.children || []).forEach(function (c) {
+        const tg = c.tagName.toLowerCase();
+        if (tg === 'tr') srcRows.push(c);
+        else if (tg === 'thead' || tg === 'tbody' || tg === 'tfoot') collect(c);
+      });
+    })(el);
+    const built = [];
+    srcRows.forEach(function (tr) {
+      const cells = Array.from(tr.children).filter(function (c) {
+        const t = c.tagName.toLowerCase();
+        return t === 'td' || t === 'th';
+      });
+      if (!cells.length) return;
+      const trOut = document.createElement('tr');
+      cells.forEach(function (cell) {
+        const c = document.createElement(built.length === 0 ? 'th' : 'td');
+        sanitizePastedInline(cell, c, {});
+        trimInlineEdges(c);
+        trOut.appendChild(c);
+      });
+      built.push(trOut);
+    });
+    if (!built.length) return null;
+    const cols = built.reduce(function (m, tr) { return Math.max(m, tr.children.length); }, 0);
+    built.forEach(function (tr, i) {
+      const cellTag = i === 0 ? 'th' : 'td';
+      while (tr.children.length < cols) tr.appendChild(document.createElement(cellTag));
+      while (tr.children.length > cols) tr.removeChild(tr.lastElementChild);
+    });
+    const table = document.createElement('table');
+    const thead = document.createElement('thead');
+    const tbody = document.createElement('tbody');
+    built.forEach(function (tr, i) { (i === 0 ? thead : tbody).appendChild(tr); });
+    table.appendChild(thead); table.appendChild(tbody);
+    return table;
+  }
+  // 顶层块清洗：把剪贴板 HTML（KMark 自身 / 浏览器 / Word / 表格）转成编辑器可直接插入的节点
+  function sanitizePastedBlocks(src, out) {
+    const inlineBuf = document.createDocumentFragment();
+    function flushInline() {
+      if (!inlineBuf.hasChildNodes()) return;
+      const p = document.createElement('p');
+      sanitizePastedInline(inlineBuf, p, {});
+      trimInlineEdges(p);
+      if (pasteBlockHasContent(p)) out.push(p);
+      while (inlineBuf.firstChild) inlineBuf.removeChild(inlineBuf.firstChild);
+    }
+    Array.from(src.childNodes).forEach(function (node) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (String(node.nodeValue || '').replace(/\u200b/g, '').trim() === '') {
+          if (inlineBuf.hasChildNodes()) inlineBuf.appendChild(document.createTextNode(' '));
+        } else {
+          inlineBuf.appendChild(node.cloneNode(true));
+        }
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node;
+      const tag = el.tagName.toLowerCase();
+      if (/^(script|style|noscript|template|meta|link|title|head)$/.test(tag)) return;
+      if (el.classList && (el.classList.contains('code-hl') || el.classList.contains('img-fallback'))) return;
+      if (el.classList && el.classList.contains('code-block')) {
+        flushInline();
+        const langInp = el.querySelector('input.code-lang');
+        const lang = ((langInp && langInp.value) || el.getAttribute('data-lang') || '').trim();
+        const srcCode = codeInputOf(el);
+        const code = srcCode ? codeTextOf(srcCode) : '';
+        const wrap = makeCodeBlockDom(lang);
+        const dst = codeInputOf(wrap);
+        if (dst) setCodeText(dst, code);
+        syncCodeHighlight(wrap);
+        out.push(wrap);
+        return;
+      }
+      if (el.classList && el.classList.contains('attach-card')) {
+        flushInline();
+        const md = attachMdFromCardEl(el);
+        if (md && parseAttachMd(md)) {
+          const p = document.createElement('p');
+          p.innerHTML = inline(md);
+          out.push(p);
+        } else {
+          inlineBuf.appendChild(el.cloneNode(true));
+        }
+        return;
+      }
+      if (!PASTE_BLOCK_TAGS.has(tag)) {
+        inlineBuf.appendChild(el.cloneNode(true));
+        return;
+      }
+      flushInline();
+      if (/^h[1-6]$/.test(tag)) {
+        const h = document.createElement(tag);
+        sanitizePastedInline(el, h, {});
+        trimInlineEdges(h);
+        if (pasteBlockHasContent(h)) out.push(h);
+        return;
+      }
+      if (tag === 'p') {
+        const p = document.createElement('p');
+        sanitizePastedInline(el, p, {});
+        trimInlineEdges(p);
+        if (pasteBlockHasContent(p)) out.push(p);
+        return;
+      }
+      if (tag === 'hr') { out.push(document.createElement('hr')); return; }
+      if (tag === 'ul' || tag === 'ol') {
+        const list = document.createElement(tag);
+        collectPastedListItems(el, list);
+        if (list.children.length) out.push(list);
+        return;
+      }
+      if (tag === 'li') {
+        const list = document.createElement('ul');
+        collectPastedListItems({ children: [el] }, list);
+        if (list.children.length) out.push(list);
+        return;
+      }
+      if (tag === 'blockquote') {
+        const bq = document.createElement('blockquote');
+        const inner = [];
+        sanitizePastedBlocks(el, inner);
+        inner.forEach(function (n) {
+          const p = document.createElement('p');
+          if (n.tagName === 'P' || /^H[1-6]$/.test(n.tagName)) p.innerHTML = n.innerHTML;
+          else if (n.tagName === 'UL' || n.tagName === 'OL') p.innerHTML = Array.from(n.children).map(function (li) { return li.innerHTML; }).join('<br>');
+          else return;
+          trimInlineEdges(p);
+          if (pasteBlockHasContent(p)) bq.appendChild(p);
+        });
+        if (bq.children.length) out.push(bq);
+        return;
+      }
+      if (tag === 'pre') {
+        const codeEl = el.querySelector('code');
+        const cls = (codeEl && codeEl.className) || el.className || '';
+        const lm = /(?:language|lang)-([\w+#.-]+)/i.exec(cls);
+        let code = String((codeEl || el).textContent || '').replace(/\r\n?/g, '\n').replace(/\n$/, '');
+        const wrap = makeCodeBlockDom(lm ? lm[1] : '');
+        const dst = codeInputOf(wrap);
+        if (dst) setCodeText(dst, code);
+        syncCodeHighlight(wrap);
+        out.push(wrap);
+        return;
+      }
+      if (tag === 'table') {
+        const t = sanitizePastedTable(el);
+        if (t) out.push(t);
+        return;
+      }
+      if (tag === 'tr' || tag === 'td' || tag === 'th' || tag === 'thead' || tag === 'tbody' || tag === 'tfoot') {
+        sanitizePastedBlocks(el, out);
+        return;
+      }
+      // div / section / article 等容器：含块级子元素就拆开，否则整段当作一个段落
+      if (containerHasBlockChild(el)) {
+        sanitizePastedBlocks(el, out);
+      } else {
+        const p = document.createElement('p');
+        sanitizePastedInline(el, p, {});
+        trimInlineEdges(p);
+        if (pasteBlockHasContent(p)) out.push(p);
+      }
+    });
+    flushInline();
+  }
+  function sanitizeClipboardNodes(html) {
+    if (!html) return [];
+    let doc = null;
+    try { doc = new DOMParser().parseFromString(String(html), 'text/html'); } catch (_) { return []; }
+    if (!doc || !doc.body) return [];
+    const out = [];
+    sanitizePastedBlocks(doc.body, out);
+    return out;
+  }
+
+  // 找到选区起点所在的顶层块（#editor 的直接子元素）；起点直接在 #editor 上时返回 null
+  function topBlockOfPoint(container) {
+    let n = container;
+    while (n && n !== editor) {
+      if (n.parentNode === editor) return n;
+      n = n.parentNode;
+    }
+    return null;
+  }
+  function placeCaretAtEndOfBlock(el) {
+    if (!el) return;
+    let t = el;
+    if (t.classList && t.classList.contains('code-block')) {
+      const ci = codeInputOf(t);
+      if (ci) { placeCaretAtEnd(ci); return; }
+    }
+    if (t.tagName === 'UL' || t.tagName === 'OL') t = t.lastElementChild || t;
+    else if (t.tagName === 'BLOCKQUOTE') t = t.lastElementChild || t;
+    else if (t.tagName === 'TABLE') {
+      const cells = t.querySelectorAll('td,th');
+      t = cells.length ? cells[cells.length - 1] : t;
+    }
+    placeCaretAtEnd(t);
+  }
+  function hydratePastedBlocks(items) {
+    items.forEach(function (n) {
+      if (n.nodeType !== Node.ELEMENT_NODE) return;
+      if (n.classList && n.classList.contains('code-block')) { syncCodeHighlight(n); return; }
+      hydrateImages(n);
+      applyTableSizes(n);
+    });
+  }
+  // 把行内格式化节点插入当前光标处（不拆段落，选区被替换）
+  function insertInlineNodes(nodes) {
+    const items = Array.from(nodes || []);
+    if (!items.length) return false;
+    const sel = window.getSelection();
+    if (!sel) return false;
+    if (!sel.rangeCount) {
+      const r0 = document.createRange(); r0.selectNodeContents(editor); r0.collapse(false);
+      sel.removeAllRanges(); sel.addRange(r0);
+    }
+    let range = sel.getRangeAt(0);
+    if (!editor.contains(range.startContainer) && range.startContainer !== editor) {
+      editor.focus();
+      range = document.createRange(); range.selectNodeContents(editor); range.collapse(false);
+      sel.removeAllRanges(); sel.addRange(range);
+    }
+    // 起点在 #editor 根上：先造一个段落作为容器，避免把行内节点直接塞进根节点
+    if (range.startContainer === editor) {
+      const p = document.createElement('p');
+      editor.insertBefore(p, editor.childNodes[range.startOffset] || null);
+      range = document.createRange();
+      range.setStart(p, 0); range.collapse(true);
+    }
+    range.deleteContents();
+    const frag = document.createDocumentFragment();
+    items.forEach(function (n) { frag.appendChild(n); });
+    const last = items[items.length - 1];
+    range.insertNode(frag);
+    const r2 = document.createRange();
+    r2.setStartAfter(last); r2.collapse(true);
+    sel.removeAllRanges(); sel.addRange(r2);
+    hydratePastedBlocks(items);
+    editor.focus();
+    updateEmptyState();
+    buildOutline();
+    refreshMenus();
+    markDirty();
+    return true;
+  }
+  // 把块节点插入光标处：段落内按光标分裂，其它块（标题/列表/引用…）整块之后插入
+  function insertBlockNodes(blocks) {
+    const items = Array.from(blocks || []).filter(Boolean);
+    if (!items.length) return false;
+    const sel = window.getSelection();
+    if (!sel) return false;
+    if (!sel.rangeCount) {
+      const r0 = document.createRange(); r0.selectNodeContents(editor); r0.collapse(false);
+      sel.removeAllRanges(); sel.addRange(r0);
+    }
+    let range = sel.getRangeAt(0);
+    if (!editor.contains(range.startContainer) && range.startContainer !== editor) {
+      range = document.createRange(); range.selectNodeContents(editor); range.collapse(false);
+      sel.removeAllRanges(); sel.addRange(range);
+    }
+    // 多块选区先让浏览器删除选区内容（会合并残留块），再按折叠光标插入
+    if (!range.collapsed) {
+      try { document.execCommand('delete'); } catch (_) {}
+      const s2 = window.getSelection();
+      if (s2 && s2.rangeCount) range = s2.getRangeAt(0);
+      if (!range.collapsed) { range.deleteContents(); range.collapse(true); }
+    }
+    const inserted = [];
+    if (range.startContainer === editor) {
+      const ref = editor.childNodes[range.startOffset] || null;
+      items.forEach(function (n) { editor.insertBefore(n, ref); inserted.push(n); });
+    } else {
+      const top = topBlockOfPoint(range.startContainer);
+      if (top && top.tagName === 'P' && top.parentNode === editor) {
+        // 段落内粘贴：光标前后内容各自成段，粘贴块插在中间；空的占位段落直接替换掉
+        const beforeR = document.createRange();
+        beforeR.selectNodeContents(top);
+        try { beforeR.setEnd(range.startContainer, range.startOffset); } catch (_) {}
+        const afterR = document.createRange();
+        afterR.selectNodeContents(top);
+        try { afterR.setStart(range.endContainer, range.endOffset); } catch (_) {}
+        const beforeP = document.createElement('p');
+        beforeP.appendChild(beforeR.cloneContents());
+        const afterP = document.createElement('p');
+        afterP.appendChild(afterR.cloneContents());
+        pruneEmptyText(beforeP); pruneEmptyText(afterP);
+        const seq = [];
+        if (pasteBlockHasContent(beforeP)) seq.push(beforeP);
+        items.forEach(function (n) { seq.push(n); });
+        if (pasteBlockHasContent(afterP)) seq.push(afterP);
+        seq.forEach(function (n) { editor.insertBefore(n, top); });
+        editor.removeChild(top);
+        inserted.push.apply(inserted, items);
+      } else if (top && top.parentNode === editor) {
+        // 标题 / 列表 / 引用 / 代码块 / 表格等：整块之后插入，不破坏原块结构
+        const ref = top.nextSibling;
+        items.forEach(function (n) { editor.insertBefore(n, ref); inserted.push(n); });
+      } else {
+        items.forEach(function (n) { editor.appendChild(n); inserted.push(n); });
+      }
+    }
+    hydratePastedBlocks(inserted);
+    ensureEmptyParagraph();
+    const last = inserted[inserted.length - 1];
+    if (last) placeCaretAtEndOfBlock(last);
+    editor.focus();
+    updateEmptyState();
+    buildOutline();
+    refreshMenus();
+    markDirty();
+    return true;
+  }
+  // 智能粘贴：HTML 有格式走 HTML；纯文本含 Markdown 语法按 Markdown 解析；否则按纯文本插入
+  function insertSmartPastedContent(text, html) {
+    if (html) {
+      const hn = sanitizeClipboardNodes(html);
+      if (hn.length && nodesHaveFormatting(hn)) {
+        if (hn.length === 1 && hn[0].tagName === 'P') {
+          insertInlineNodes(hn[0].childNodes);
+          return 'html-inline';
+        }
+        insertBlockNodes(hn);
+        return 'html-block';
+      }
+    }
+    const rawText = String(text || '');
+    if (looksLikeMarkdown(rawText)) {
+      const mn = markdownNodesOf(rawText);
+      if (mn.length) {
+        if (mn.length === 1 && mn[0].tagName === 'P') {
+          insertInlineNodes(mn[0].childNodes);
+          return 'markdown-inline';
+        }
+        insertBlockNodes(mn);
+        return 'markdown-block';
+      }
+    }
+    insertPlainPastedText(rawText);
+    return 'text';
+  }
+
+  // 粘贴分流：剪贴板是文件 → 宿主按路径挂载；是附件卡片 Markdown → 宿主带入附件后生成卡片；
+  // 其余按 HTML 格式 / Markdown 语法 / 纯文本依次尝试
+  function routePastedContent(hasFiles, text, html) {
     if (preOfSelection() || cellOfSelection().cell) { insertPlainPastedText(text || ''); return 'text'; }
     if (hasFiles) { bridge('pasteFiles', { file: currentFile || '' }); return 'files'; }
     const att = parseAttachMd(text);
     if (att) { bridge('pasteAttachment', { md: att.md, src: att.src, file: currentFile || '' }); return 'attach'; }
-    insertPlainPastedText(text || '');
-    return 'text';
+    return insertSmartPastedContent(text || '', html || '');
   }
   function insertPlainPastedText(text) {
     if (preOfSelection()) { insertInCode(text); markDirty(); return; }
@@ -2769,7 +3379,9 @@
     const cd = e.clipboardData || window.clipboardData;
     const files = cd && cd.files ? cd.files : null;
     const text = cd ? (cd.getData('text/plain') || '') : '';
-    routePastedContent(!!(files && files.length > 0), text);
+    let html = '';
+    try { html = cd && cd.getData ? (cd.getData('text/html') || '') : ''; } catch (_) { html = ''; }
+    routePastedContent(!!(files && files.length > 0), text, html);
   });
 
   /* ============================================================
@@ -4070,7 +4682,7 @@
     if (preOfSelection() || cellOfSelection().cell) { insertPlainPastedText(text); return; }
     const att = parseAttachMd(text);
     if (att) { bridge('pasteAttachment', { md: att.md, src: att.src, file: currentFile || '' }); return; }
-    insertPlainPastedText(text);
+    insertSmartPastedContent(text, '');
   }
   function syncDocStatus() {
     const el = document.getElementById('doc-name');
@@ -5008,6 +5620,81 @@
       ag2.length = 0;
       handleAttachmentCopied({ ok: false, error: '找不到附件文件，无法复制' });
       check('附件复制: 宿主报错时仅提示不移除卡片', ag2.length === 0 && editor.textContent.indexOf('普通文字') !== -1);
+      // 5e-3. 格式化粘贴：复制的 Markdown 文本 / 富文本 HTML 按格式还原
+      function pasteCaretAtEnd(el) {
+        const r = document.createRange(); r.selectNodeContents(el); r.collapse(false);
+        const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+      }
+      editor.innerHTML = '<p><br></p>'; pasteCaretAtEnd(editor.firstChild);
+      const pr1 = routePastedContent(false, '## aaa', '');
+      check('格式化粘贴: 纯文本 Markdown 标题还原为二级标题块', pr1 === 'markdown-block' &&
+            editor.children.length === 1 && editor.firstElementChild.tagName === 'H2' &&
+            editor.firstElementChild.textContent === 'aaa' && getMarkdown() === '## aaa', pr1 + ' | ' + editor.innerHTML);
+      editor.innerHTML = '<p>前文 </p>'; pasteCaretAtEnd(editor.firstChild);
+      const pr2 = routePastedContent(false, '**加粗** 与 `代码`', '');
+      check('格式化粘贴: 行内 Markdown 语法就地生效', pr2 === 'markdown-inline' &&
+            editor.children.length === 1 && editor.querySelector('strong') && editor.querySelector('strong').textContent === '加粗' &&
+            editor.querySelector('code') && editor.querySelector('code').textContent === '代码' &&
+            getMarkdown() === '前文 **加粗** 与 `代码`', pr2 + ' | ' + getMarkdown());
+      editor.innerHTML = '<p><br></p>'; pasteCaretAtEnd(editor.firstChild);
+      const mdMulti = '# 标题\n\n- 第一项\n- 第二项\n\n> 引用文字';
+      const pr3 = routePastedContent(false, mdMulti, '');
+      check('格式化粘贴: 多行 Markdown 还原标题/列表/引用块', pr3 === 'markdown-block' &&
+            !!editor.querySelector('h1') && editor.querySelectorAll('ul > li').length === 2 &&
+            !!editor.querySelector('blockquote > p') && getMarkdown() === mdMulti, pr3 + ' | ' + getMarkdown());
+      editor.innerHTML = '<p><br></p>'; pasteCaretAtEnd(editor.firstChild);
+      const mdTable = '| A | B |\n| --- | --- |\n| 1 | 2 |';
+      const pr4 = routePastedContent(false, mdTable, '');
+      check('格式化粘贴: Markdown 表格还原为可编辑表格', pr4 === 'markdown-block' &&
+            !!editor.querySelector('table thead th') && editor.querySelectorAll('table tbody td').length === 2 &&
+            getMarkdown() === mdTable, pr4 + ' | ' + getMarkdown());
+      editor.innerHTML = '<p>正文</p>'; pasteCaretAtEnd(editor.firstChild);
+      const pr5 = routePastedContent(false, '普通文字', '');
+      check('格式化粘贴: 普通文本仍按纯文本插入', pr5 === 'text' && editor.children.length === 1 &&
+            editor.textContent === '正文普通文字' && !editor.querySelector('strong,em,code,h1,h2,ul'), pr5 + ' | ' + editor.innerHTML);
+      editor.innerHTML = '<p><br></p>'; pasteCaretAtEnd(editor.firstChild);
+      const pr6 = routePastedContent(false, 'aaa', '<meta charset="utf-8"><h2>aaa</h2>');
+      check('格式化粘贴: 剪贴板 HTML 标题保留格式', pr6 === 'html-block' && editor.children.length === 1 &&
+            editor.firstElementChild.tagName === 'H2' && getMarkdown() === '## aaa', pr6 + ' | ' + editor.innerHTML);
+      editor.innerHTML = '<p>前文 </p>'; pasteCaretAtEnd(editor.firstChild);
+      const pr7 = routePastedContent(false, '你好 世界', '<p>你好 <strong>世界</strong></p>');
+      check('格式化粘贴: 复制的富文本段落保留粗体等行内格式', pr7 === 'html-inline' && editor.children.length === 1 &&
+            !!editor.querySelector('strong') && editor.querySelector('strong').textContent === '世界' &&
+            getMarkdown() === '前文 你好 **世界**', pr7 + ' | ' + getMarkdown());
+      editor.innerHTML = '<p><br></p>'; pasteCaretAtEnd(editor.firstChild);
+      const webHtml = '<div><h1>标题</h1><p>正文 <span style="font-weight:700">粗体</span> 与 <a href="https://example.com">链接</a></p>' +
+        '<ul><li>甲</li><li>乙</li></ul><p onclick="alert(1)">安全<scr' + 'ipt>window.__pasteXss = 1</scr' + 'ipt><a href="javascript:alert(1)">坏链</a></p></div>';
+      const pr8 = routePastedContent(false, '标题\n正文 粗体 与 链接\n甲\n乙\n安全坏链', webHtml);
+      check('格式化粘贴: 网页/Word HTML 清洗后保留标题/粗体/链接/列表', pr8 === 'html-block' &&
+            !!editor.querySelector('h1') && !!editor.querySelector('strong') &&
+            !!editor.querySelector('a[href="https://example.com"]') && editor.querySelectorAll('ul > li').length === 2 &&
+            !editor.querySelector('script') && !editor.querySelector('[onclick]') &&
+            !editor.querySelector('a[href^="javascript"]') && editor.textContent.indexOf('安全坏链') !== -1 &&
+            !window.__pasteXss, pr8 + ' | ' + editor.innerHTML);
+      editor.innerHTML = '<p><br></p>'; pasteCaretAtEnd(editor.firstChild);
+      const pr9 = routePastedContent(false, '## aaa', '<meta charset="utf-8"><span style="font-family: Arial">## aaa</span>');
+      check('格式化粘贴: 无格式 HTML 包装的 Markdown 文本仍按 Markdown 解析', pr9 === 'markdown-block' &&
+            !!editor.firstElementChild && editor.firstElementChild.tagName === 'H2' && getMarkdown() === '## aaa', pr9 + ' | ' + editor.innerHTML);
+      editor.innerHTML = '<p>前文后文</p>';
+      const midR = document.createRange();
+      midR.setStart(editor.firstChild.firstChild, 2); midR.collapse(true);
+      const midS = window.getSelection(); midS.removeAllRanges(); midS.addRange(midR);
+      const pr10 = routePastedContent(false, '## 标题', '');
+      check('格式化粘贴: 段落中间粘贴块级 Markdown 时前后文自动分段', pr10 === 'markdown-block' &&
+            editor.children.length === 3 && editor.children[0].textContent === '前文' &&
+            editor.children[1].tagName === 'H2' && editor.children[2].textContent === '后文' &&
+            getMarkdown() === '前文\n\n## 标题\n\n后文', pr10 + ' | ' + getMarkdown());
+      editor.innerHTML = '<p><br></p>'; pasteCaretAtEnd(editor.firstChild);
+      const mdCode = '```rust\nfn main() {}\n```\n\n- [x] 完成\n- [ ] 待办';
+      const pr11 = routePastedContent(false, mdCode, '');
+      check('格式化粘贴: 代码块与任务列表还原', pr11 === 'markdown-block' && !!editor.querySelector('.code-block') &&
+            editor.querySelectorAll('li.task').length === 2 && getMarkdown() === mdCode, pr11 + ' | ' + getMarkdown());
+      editor.innerHTML = '<p><br></p>'; pasteCaretAtEnd(editor.firstChild);
+      const kbHtml = '<div class="code-block" data-lang="js"><div class="code-head"><input class="code-lang" value="js"></div>' +
+        '<pre><code class="code-input">const a = 1;</code><code class="code-hl">dup</code></pre></div>';
+      const pr12 = routePastedContent(false, 'const a = 1;', kbHtml);
+      check('格式化粘贴: 复制 KMark 代码块不重复内容', pr12 === 'html-block' &&
+            !!editor.querySelector('.code-block') && getMarkdown() === '```js\nconst a = 1;\n```', pr12 + ' | ' + getMarkdown());
       // 未保存文档保存时附件同名冲突被宿主改名：卡片路径与 Markdown 同步更新
       editor.innerHTML = markdownToHtml('[📎 合同.txt](attachments/合同.txt "5 B")');
       const renCard = editor.querySelector('.attach-card');
