@@ -18,7 +18,7 @@
   let dirty = false;
   let toastTimer = null;
   let currentFile = '';
-  let appVersion = '1.5.2';
+  let appVersion = '1.5.3';
   let isComposing = false;
 
   // 代码区把空白也按原样渲染（pre 默认会丢行尾空格；pre-wrap 可自动折行）
@@ -2562,7 +2562,7 @@
   function convertBlock(block, newTag, innerHtml) {
     const el = document.createElement(newTag);
     el.innerHTML = innerHtml !== undefined ? innerHtml : block.innerHTML;
-    editor.replaceChild(el, block);
+    (block.parentNode || editor).replaceChild(el, block);
     // 光标放到元素末尾
     const sel = window.getSelection();
     const range = document.createRange();
@@ -2572,10 +2572,69 @@
     return el;
   }
 
+  // 光标在块内已走过的文本长度（用于去掉行首标记后还原光标的相对位置）
+  function caretTextOffsetIn(block) {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return -1;
+    const r = sel.getRangeAt(0);
+    if (r.startContainer !== block && !block.contains(r.startContainer)) return -1;
+    const pre = document.createRange();
+    pre.selectNodeContents(block);
+    try { pre.setEnd(r.startContainer, r.startOffset); } catch (_) { return -1; }
+    return pre.toString().length;
+  }
+  // 把光标放到块内第 offset 个字符之前（跨行内元素按文本节点累计；越界则放到块末尾）
+  function placeCaretAtTextOffset(root, offset) {
+    const sel = window.getSelection();
+    const range = document.createRange();
+    let left = Math.max(0, offset);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+    while (walker.nextNode()) {
+      const tn = walker.currentNode;
+      const len = (tn.nodeValue || '').length;
+      if (left <= len) {
+        range.setStart(tn, left);
+        range.collapse(true);
+        sel.removeAllRanges(); sel.addRange(range);
+        editor.focus();
+        return;
+      }
+      left -= len;
+    }
+    range.selectNodeContents(root);
+    range.collapse(false);
+    sel.removeAllRanges(); sel.addRange(range);
+    editor.focus();
+  }
+  // 从块开头删掉 count 个字符（可能跨多个文本节点 / 行内元素），保留其余内容与行内格式
+  function stripBlockPrefix(block, count) {
+    let left = count;
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, null, false);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    for (let i = 0; i < nodes.length && left > 0; i++) {
+      const tn = nodes[i];
+      const val = tn.nodeValue || '';
+      if (val.length <= left) {
+        left -= val.length;
+        tn.remove();
+      } else {
+        tn.nodeValue = val.slice(left);
+        left = 0;
+      }
+    }
+    // 清理被删空的行内元素（保留图片、换行、复选框等非文本节点）
+    block.querySelectorAll('strong,em,code,del,a,span,s,u,b,i,kbd,mark').forEach(function (el) {
+      if (!(el.textContent || '') && !el.querySelector('img,br,input')) el.remove();
+    });
+  }
+
   // 在输入时检测行首 markdown 标记
+  // 支持两种输入方式：空段落里先敲标记（如 "## "），以及把光标放到已有文字最前面再补标记（"## 已有文字"）
   function checkBlockSyntax(block) {
     if (!block) return;
     const tag = block.tagName.toLowerCase();
+    const topLevel = block.parentElement === editor;
     // 只在段落里检测标题/引用/代码，在 li 里不重复转换
     if (tag === 'p' || tag === 'div') {
       const text = block.textContent;
@@ -2594,23 +2653,50 @@
         markDirty(); buildOutline();
         return true;
       }
-      // 标题
-      m = text.match(/^(#{1,6})\s+$/);
+      // 标题："# "~"###### "（或在已有文字前补上 "# " 标记，保留文字及其行内格式）
+      // 只在顶层段落里转换：引用块内不支持标题，保持原文（保存时写作 "> ## 文字"）
+      m = topLevel ? text.match(/^(#{1,6})[^\S\r\n]+([\s\S]*)$/) : null;
       if (m) {
         const lv = m[1].length;
-        convertBlock(block, 'h' + lv, '');
+        const rest = m[2];
+        if (rest === '') {
+          convertBlock(block, 'h' + lv, '');
+        } else {
+          const caretOff = caretTextOffsetIn(block);
+          const markerLen = m[0].length - rest.length;
+          stripBlockPrefix(block, markerLen);
+          const h = convertBlock(block, 'h' + lv);
+          if (caretOff >= 0) placeCaretAtTextOffset(h, Math.max(0, caretOff - markerLen));
+          else placeCaretAtStart(h);
+        }
         markDirty(); buildOutline();
         return true;
       }
-      // 引用
-      if (text === '> ' || text === '>') {
-        const bq = document.createElement('blockquote');
-        const p = document.createElement('p'); p.innerHTML = '<br>';
-        bq.appendChild(p);
-        editor.replaceChild(bq, block);
-        placeCaretAtStart(p);
-        markDirty();
-        return true;
+      // 引用：">" / "> "（或在已有文字前补上 "> " 标记）；引用块内部的段落不再嵌套引用
+      if (topLevel) {
+        m = text.match(/^>[^\S\r\n]?([\s\S]*)$/);
+        if (m) {
+          const rest = m[1];
+          const bq = document.createElement('blockquote');
+          const p = document.createElement('p');
+          if (rest === '') {
+            p.innerHTML = '<br>';
+            bq.appendChild(p);
+            editor.replaceChild(bq, block);
+            placeCaretAtStart(p);
+          } else {
+            const caretOff = caretTextOffsetIn(block);
+            const markerLen = m[0].length - rest.length;
+            stripBlockPrefix(block, markerLen);
+            p.innerHTML = block.innerHTML;
+            bq.appendChild(p);
+            editor.replaceChild(bq, block);
+            if (caretOff >= 0) placeCaretAtTextOffset(p, Math.max(0, caretOff - markerLen));
+            else placeCaretAtStart(p);
+          }
+          markDirty();
+          return true;
+        }
       }
       // 水平线
       if (text === '---' || text === '***') {
@@ -2621,29 +2707,99 @@
         return true;
       }
     }
-    // 无序/有序列表：输入 "- " / "* " / "1. " 转列表项
-    if (tag === 'p' || tag === 'div' || tag === 'li') {
+    // 无序/有序/任务列表：输入 "- " / "* " / "1. " / "- [ ] " 转列表项
+    // 也支持在已有文字前补标记（转为列表项并保留原有文字与行内格式）
+    if (tag === 'li' || ((tag === 'p' || tag === 'div') && topLevel)) {
       const text = block.textContent;
-      let m = text.match(/^([-*+])\s+$/);
+      // 任务列表：- [ ] / - [x]
+      let m = text.match(/^([-*+])[^\S\r\n]+\[([ xX])\][^\S\r\n]+([\s\S]*)$/);
+      if (m) {
+        const rest = m[3];
+        const checked = m[2].toLowerCase() === 'x';
+        const markerLen = m[0].length - rest.length;
+        if (tag === 'li') {
+          if (!block.classList.contains('task')) {
+            const caretOff = caretTextOffsetIn(block);
+            stripBlockPrefix(block, markerLen);
+            makeTaskItem(block, checked);
+            if (caretOff >= 0) placeCaretAtTextOffset(block, Math.max(0, caretOff - markerLen));
+          }
+        } else if (rest === '') {
+          makeList(block, 'ul', true, checked);
+        } else {
+          const caretOff = caretTextOffsetIn(block);
+          stripBlockPrefix(block, markerLen);
+          const li = makeList(block, 'ul', true, checked, block.innerHTML);
+          if (li && caretOff >= 0) placeCaretAtTextOffset(li, Math.max(0, caretOff - markerLen));
+        }
+        return true;
+      }
+      // 无序列表
+      m = text.match(/^([-*+])[^\S\r\n]+$/);
       if (m) {
         makeList(block, 'ul', false);
         return true;
       }
-      m = text.match(/^(\d+)\.\s+$/);
+      m = text.match(/^([-*+])[^\S\r\n]+([\s\S]+)$/);
+      if (m) {
+        const rest = m[2];
+        const markerLen = m[0].length - rest.length;
+        if (tag === 'li') {
+          const caretOff = caretTextOffsetIn(block);
+          stripBlockPrefix(block, markerLen);
+          if (caretOff >= 0) placeCaretAtTextOffset(block, Math.max(0, caretOff - markerLen));
+          markDirty();
+        } else {
+          const caretOff = caretTextOffsetIn(block);
+          stripBlockPrefix(block, markerLen);
+          const li = makeList(block, 'ul', false, false, block.innerHTML);
+          if (li && caretOff >= 0) placeCaretAtTextOffset(li, Math.max(0, caretOff - markerLen));
+        }
+        return true;
+      }
+      // 有序列表
+      m = text.match(/^(\d+)\.[^\S\r\n]+$/);
       if (m) {
         makeList(block, 'ol', false);
         return true;
       }
-      m = text.match(/^([-*+])\s+\[([ xX])\]\s+$/);
+      m = text.match(/^(\d+)\.[^\S\r\n]+([\s\S]+)$/);
       if (m) {
-        makeList(block, 'ul', true, m[2].toLowerCase() === 'x');
+        const rest = m[2];
+        const markerLen = m[0].length - rest.length;
+        if (tag === 'li') {
+          const caretOff = caretTextOffsetIn(block);
+          stripBlockPrefix(block, markerLen);
+          if (caretOff >= 0) placeCaretAtTextOffset(block, Math.max(0, caretOff - markerLen));
+          markDirty();
+        } else {
+          const caretOff = caretTextOffsetIn(block);
+          stripBlockPrefix(block, markerLen);
+          const li = makeList(block, 'ol', false, false, block.innerHTML);
+          if (li && caretOff >= 0) placeCaretAtTextOffset(li, Math.max(0, caretOff - markerLen));
+        }
         return true;
+      }
+      // 列表项内行首补 "[ ] " / "[x] " → 任务列表项
+      if (tag === 'li' && !block.classList.contains('task')) {
+        m = text.match(/^\[([ xX])\][^\S\r\n]+([\s\S]*)$/);
+        if (m) {
+          const rest = m[2];
+          const markerLen = m[0].length - rest.length;
+          const caretOff = caretTextOffsetIn(block);
+          stripBlockPrefix(block, markerLen);
+          makeTaskItem(block, m[1].toLowerCase() === 'x');
+          if (caretOff >= 0) placeCaretAtTextOffset(block, Math.max(0, caretOff - markerLen));
+          return true;
+        }
       }
     }
     return false;
   }
 
-  function makeList(block, listTag, task, checked) {
+  // 把 block 转成列表项并返回新建的 li（contentHtml 为空/未传时生成空占位）
+  function makeList(block, listTag, task, checked, contentHtml) {
+    const hasContent = contentHtml !== undefined && contentHtml !== '';
     let ul = block.parentElement;
     if (ul && ul.tagName.toLowerCase() === 'li') ul = ul.parentElement;
     if (!ul || ul.tagName.toLowerCase() !== listTag) {
@@ -2652,7 +2808,7 @@
     } else {
       // 已在同类列表中，清空当前 li 文本即可
       block.innerHTML = '';
-      return;
+      return null;
     }
     const li = document.createElement('li');
     if (task) {
@@ -2660,12 +2816,30 @@
       const cb = document.createElement('input');
       cb.type = 'checkbox'; cb.checked = !!checked;
       li.appendChild(cb);
-      li.appendChild(document.createTextNode('\u200b'));
+      if (hasContent) li.insertAdjacentHTML('beforeend', contentHtml);
+      else li.appendChild(document.createTextNode('\u200b'));
+      ul.appendChild(li);
+      placeCaretAtStart(cb.nextSibling || li);
     } else {
-      li.innerHTML = '<br>';
+      li.innerHTML = hasContent ? contentHtml : '<br>';
+      ul.appendChild(li);
+      placeCaretAtStart(li);
     }
-    ul.appendChild(li);
-    placeCaretAtStart(li);
+    markDirty();
+    return li;
+  }
+
+  // 把已有的列表项（或段落）就地转成任务列表项：行首插入复选框，保留原有内容
+  function makeTaskItem(li, checked) {
+    Array.prototype.slice.call(li.childNodes).forEach(function (n) {
+      if (n.nodeType === Node.ELEMENT_NODE && n.tagName === 'INPUT') li.removeChild(n);
+    });
+    li.className = 'task';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.checked = !!checked;
+    li.insertBefore(cb, li.firstChild);
+    if (!cb.nextSibling) li.appendChild(document.createTextNode('\u200b'));
+    placeCaretAtStart(cb.nextSibling);
     markDirty();
   }
 
@@ -5809,6 +5983,100 @@
       sel.removeAllRanges(); sel.addRange(rng);
       checkBlockSyntax(currentBlock());
       check('输入规则: 1. 变有序列表', editor.querySelector('ol li') !== null);
+
+      // 9a. 在已有文字前补 "## " 等标记：转对应块并保留文字与行内格式
+      function testCaretIn(node, off) {
+        const s2 = window.getSelection();
+        const r2 = document.createRange();
+        r2.setStart(node, off); r2.collapse(true);
+        s2.removeAllRanges(); s2.addRange(r2);
+      }
+      editor.innerHTML = '<p>## aaa</p>';
+      testCaretIn(editor.firstChild.firstChild, 3);
+      let okA = checkBlockSyntax(currentBlock());
+      check('输入规则: 已有文字前补 "## " 变二级标题',
+        okA === true && editor.firstChild.tagName === 'H2' && editor.firstChild.textContent === 'aaa' &&
+        getMarkdown() === '## aaa', editor.innerHTML + ' | ' + getMarkdown());
+      check('输入规则: 补标记转标题后光标落在文字开头',
+        window.getSelection().anchorOffset === 0, String(window.getSelection().anchorOffset));
+
+      editor.innerHTML = '<p>## <strong>粗体</strong>文字</p>';
+      testCaretIn(editor.firstChild.firstChild, 3);
+      okA = checkBlockSyntax(currentBlock());
+      check('输入规则: 补 "## " 转标题保留粗体',
+        okA === true && editor.firstChild.tagName === 'H2' && !!editor.firstChild.querySelector('strong') &&
+        editor.firstChild.querySelector('strong').textContent === '粗体' && editor.firstChild.textContent === '粗体文字' &&
+        getMarkdown() === '## **粗体**文字', editor.innerHTML + ' | ' + getMarkdown());
+
+      editor.innerHTML = '<p><strong>## 标题</strong></p>';
+      testCaretIn(editor.firstChild.firstChild.firstChild, 3);
+      okA = checkBlockSyntax(currentBlock());
+      check('输入规则: 粗体内行首补 "## " 变标题',
+        okA === true && editor.firstChild.tagName === 'H2' && editor.firstChild.textContent === '标题' &&
+        getMarkdown() === '## **标题**', editor.innerHTML + ' | ' + getMarkdown());
+
+      editor.innerHTML = '<p>##\u00a0标题</p>';
+      testCaretIn(editor.firstChild.firstChild, 3);
+      okA = checkBlockSyntax(currentBlock());
+      check('输入规则: 补 "## " 空格为 &nbsp; 也能变标题',
+        okA === true && editor.firstChild.tagName === 'H2' && editor.firstChild.textContent === '标题', editor.innerHTML);
+
+      editor.innerHTML = '<p>##aaa</p>';
+      testCaretIn(editor.firstChild.firstChild, 5);
+      okA = checkBlockSyntax(currentBlock());
+      check('输入规则: "##aaa" 无空格不转标题', okA === false && editor.firstChild.tagName === 'P', editor.innerHTML);
+
+      editor.innerHTML = '<p>## 标题</p>';
+      testCaretIn(editor.firstChild.firstChild, 4);
+      checkBlockSyntax(currentBlock());
+      const caretNow = window.getSelection().anchorOffset;
+      check('输入规则: 补标记转标题后光标相对位置不变',
+        editor.firstChild.tagName === 'H2' && caretNow === 1, editor.innerHTML + ' | ' + caretNow);
+
+      editor.innerHTML = '<p>- 事项一</p>';
+      testCaretIn(editor.firstChild.firstChild, 2);
+      okA = checkBlockSyntax(currentBlock());
+      check('输入规则: 已有文字前补 "- " 变无序列表',
+        okA === true && !!editor.querySelector('ul > li') && editor.querySelector('ul > li').textContent === '事项一' &&
+        getMarkdown() === '- 事项一', editor.innerHTML + ' | ' + getMarkdown());
+
+      editor.innerHTML = '<p>1. 第一项</p>';
+      testCaretIn(editor.firstChild.firstChild, 3);
+      okA = checkBlockSyntax(currentBlock());
+      check('输入规则: 已有文字前补 "1. " 变有序列表',
+        okA === true && !!editor.querySelector('ol > li') && editor.querySelector('ol > li').textContent === '第一项' &&
+        getMarkdown() === '1. 第一项', editor.innerHTML + ' | ' + getMarkdown());
+
+      editor.innerHTML = '<p>&gt; 引用文字</p>';
+      testCaretIn(editor.firstChild.firstChild, 2);
+      okA = checkBlockSyntax(currentBlock());
+      check('输入规则: 已有文字前补 "> " 变引用',
+        okA === true && !!editor.querySelector('blockquote p') && editor.querySelector('blockquote p').textContent === '引用文字' &&
+        getMarkdown() === '> 引用文字', editor.innerHTML + ' | ' + getMarkdown());
+
+      editor.innerHTML = '<p>- [x] 已完成</p>';
+      testCaretIn(editor.firstChild.firstChild, 6);
+      okA = checkBlockSyntax(currentBlock());
+      const tcb = editor.querySelector('li.task input[type=checkbox]');
+      check('输入规则: 已有文字前补 "- [x] " 变已勾选任务项',
+        okA === true && !!tcb && tcb.checked && editor.querySelector('li.task').textContent === '已完成' &&
+        getMarkdown() === '- [x] 已完成', editor.innerHTML + ' | ' + getMarkdown());
+
+      editor.innerHTML = '<ul><li>[ ] 待办</li></ul>';
+      testCaretIn(editor.querySelector('li').firstChild, 4);
+      okA = checkBlockSyntax(currentBlock());
+      const lcb = editor.querySelector('li.task input[type=checkbox]');
+      check('输入规则: 列表项内补 "[ ] " 变任务列表项',
+        okA === true && !!editor.querySelector('li.task') && !!lcb && !lcb.checked &&
+        editor.querySelector('li.task').textContent === '待办' && getMarkdown() === '- [ ] 待办',
+        editor.innerHTML + ' | ' + getMarkdown());
+
+      editor.innerHTML = '<blockquote><p>## 引文</p></blockquote>';
+      testCaretIn(editor.querySelector('p').firstChild, 3);
+      okA = checkBlockSyntax(currentBlock());
+      check('输入规则: 引用块内 "# " 不转标题（保持原文可保存）',
+        okA === false && editor.innerHTML === '<blockquote><p>## 引文</p></blockquote>' && getMarkdown() === '> ## 引文',
+        editor.innerHTML + ' | ' + getMarkdown());
 
       // 10. 输入规则：**词** 变粗体
       editor.innerHTML = '<p>hello **world**</p>';
