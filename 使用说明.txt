@@ -1,4 +1,4 @@
-﻿KMark 1.5.3 — 所见即所得 Markdown 编辑器
+﻿KMark 1.5.4 — 所见即所得 Markdown 编辑器
 ==========================================
 
 【这是什么程序】
@@ -25,7 +25,7 @@ Edge 运行时，无需单独安装）。编辑器是 contenteditable 富文本�
    和设置复制到新目录，原有内容不丢。
 
 【安装程序（Setup）】
-KMark-1.5.3-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包，外加 KMark 安装外壳，带 KMark 数字签名）：
+KMark-1.5.4-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包，外加 KMark 安装外壳，带 KMark 数字签名）：
 1. 在「文件资源管理器」里双击运行，会先弹一次管理员确认（UAC），点「是」后进入向导。
    （外壳启动时会启用「还原 / 备份」特权，把内嵌的安装程序释放到 %LOCALAPPDATA%\KMark\Setup
    再以相同参数运行，安装结束后自动清理；这样在临时目录受限的电脑上也不会出现
@@ -43,7 +43,7 @@ KMark-1.5.3-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
    卸载默认保留 %APPDATA%\KMark 里的草稿与设置，交互式卸载会询问是否一并删除；
    安装目录里的 THIRD-PARTY-NOTICES.txt 为随程序分发的第三方组件许可声明。
 7. 静默安装（批量部署，请在管理员命令行中运行）：
-   KMark-1.5.3-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="安装目录"]
+   KMark-1.5.4-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="安装目录"]
    静默卸载："C:\Program Files\KMark\Uninstall.exe" /VERYSILENT /SUPPRESSMSGBOXES
 8. 如果安全软件拦截导致弹出「无法释放安装程序」之类的提示，可暂时关闭安全软件后重试，
    或直接使用绿色版：把 KMark.exe 复制到任意文件夹双击即可运行，功能与安装版完全相同。
@@ -176,6 +176,11 @@ KMark-1.5.3-win-x64-Setup.exe 是标准 Windows 安装程序（Inno Setup 打包
 · 回车分段即时生效：空文档与普通段落回车一次就生成带占位的空段落
   （有可见行高、光标直接落在下一行），不再出现要按两次回车才能换行；
   空文档始终保留一个空段落作为落点，输入不会落成裸文本
+· 回车截断：光标放在标题、列表项或段落中间按回车，会从光标处把文字截成两块
+  ——标题中间回车拆成两个同级别标题（保留粗体等行内格式），列表项中间回车
+  拆成两个列表项（任务项拆出的新项带未勾选复选框），段落中间回车拆成两个段落；
+  光标在标题 / 列表项末尾回车仍是新建空段落 / 空列表项，在开头回车则在上方补一行，
+  截断后光标停在新块开头，可直接继续输入
 · Ctrl+A 全选后删除会清成干净的单个空段落，不会残留空标题/空列表外壳
 · Ctrl+B / Ctrl+I 切换粗体、斜体：选区在粗体内再按一次即取消格式；
   光标停在粗体/斜体里按 Ctrl+B / Ctrl+I 可退出该格式继续输入

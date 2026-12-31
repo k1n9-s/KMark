@@ -18,7 +18,7 @@
   let dirty = false;
   let toastTimer = null;
   let currentFile = '';
-  let appVersion = '1.5.3';
+  let appVersion = '1.5.4';
   let isComposing = false;
 
   // 代码区把空白也按原样渲染（pre 默认会丢行尾空格；pre-wrap 可自动折行）
@@ -2854,8 +2854,9 @@
   function insertParagraphAfter(el) {
     const p = document.createElement('p');
     p.innerHTML = '<br>';
-    if (el.nextSibling) editor.insertBefore(p, el.nextSibling);
-    else editor.appendChild(p);
+    const parent = el.parentNode || editor;
+    if (el.nextSibling) parent.insertBefore(p, el.nextSibling);
+    else parent.appendChild(p);
     placeCaretAtStart(p);
   }
 
@@ -3204,12 +3205,42 @@
     });
   }
 
+  // 在光标处把块的尾部内容切出来（选区非折叠时先删掉选区内容）：
+  // 原块只保留光标前的内容，返回 { beforeHas, afterFrag, activeTags }
+  // beforeHas：光标前是否有内容；afterFrag：光标后的内容；
+  // activeTags：光标处处于激活态的行内格式（粗体/斜体/行内代码等）
+  function cutBlockTailAtCaret(block) {
+    const sel = window.getSelection();
+    if (!sel.rangeCount) return null;
+    let range = sel.getRangeAt(0);
+    if (!range.collapsed) {
+      range.deleteContents();
+      sel.collapse(range.startContainer, range.startOffset);
+      range = sel.getRangeAt(0);
+    }
+    // 光标之前的行内格式必须在 extractContents 之前取（提取后节点会被搬走）
+    const activeTags = activeInlineTags(range.startContainer, block);
+    // 光标之前是否有内容（判断是否在块首回车）
+    const beforeCheck = document.createRange();
+    beforeCheck.selectNodeContents(block);
+    beforeCheck.setEnd(range.startContainer, range.startOffset);
+    const beforeHas = contentHasAnything(beforeCheck.cloneContents());
+
+    // 把光标之后的内容整体搬到片段：只保留这些节点自身携带的格式
+    const tail = document.createRange();
+    tail.setStart(range.startContainer, range.startOffset);
+    tail.setEnd(block, block.childNodes.length);
+    const afterFrag = tail.extractContents();
+    cleanEmptyInline(block);
+    pruneEmptyText(block);
+    pruneEmptyText(afterFrag);
+    if (!hasRenderableContent(block)) block.innerHTML = '<br>';
+    return { beforeHas: beforeHas, afterFrag: afterFrag, activeTags: activeTags };
+  }
+
   // 普通段落回车：手动拆分，新段落不继承粗体/斜体等行内格式
   // （浏览器默认回车会把光标所处的行内格式带进新段落，导致无法取消）
   function splitParagraph(block) {
-    const sel = window.getSelection();
-    if (!sel.rangeCount) return;
-    let range = sel.getRangeAt(0);
     // 空段落（仅 <br> 占位）：直接在其下方新建空段落，不搬运占位；
     // 引用内的空段落则退出引用
     if (!contentHasAnything(block)) {
@@ -3220,28 +3251,9 @@
       placeCaretAtStart(np);
       return;
     }
-    if (!range.collapsed) {
-      range.deleteContents();
-      sel.collapse(range.startContainer, range.startOffset);
-      range = sel.getRangeAt(0);
-    }
-    // 光标之前是否有内容（判断是否在段首回车）
-    const beforeCheck = document.createRange();
-    beforeCheck.selectNodeContents(block);
-    beforeCheck.setEnd(range.startContainer, range.startOffset);
-    const beforeHas = contentHasAnything(beforeCheck.cloneContents());
-
-    // 把光标之后的内容整体搬到新段落：只保留这些节点自身携带的格式，
-    // 光标处处于激活态的行内格式不会带到新段落
-    const activeTags = activeInlineTags(range.startContainer, block);
-    const tail = document.createRange();
-    tail.setStart(range.startContainer, range.startOffset);
-    tail.setEnd(block, block.childNodes.length);
-    const afterFrag = tail.extractContents();
-    cleanEmptyInline(block);
-    pruneEmptyText(block);
-    pruneEmptyText(afterFrag);
-    if (!hasRenderableContent(block)) block.innerHTML = '<br>';
+    const cut = cutBlockTailAtCaret(block);
+    if (!cut) return;
+    const beforeHas = cut.beforeHas, afterFrag = cut.afterFrag, activeTags = cut.activeTags;
 
     // 引用块内回车：普通内容在引用内部新建段落（保留引用格式）；
     // 空段落再回车则退出引用，回到普通段落（与列表、标题的回车约定一致）
@@ -3272,6 +3284,42 @@
     if (!hasRenderableContent(np)) np.innerHTML = '<br>';
     block.parentNode.insertBefore(np, block.nextSibling);
     placeCaretAtStart(np);
+  }
+
+  // 标题回车：在光标处截断标题
+  // - 光标在标题中间：光标前留在原标题，光标后成为同级别的新标题
+  // - 光标在标题末尾：在下方新建普通段落（结束标题）
+  // - 光标在标题开头：内容留在原标题，在上方插入空段落
+  function splitHeading(block) {
+    if (!contentHasAnything(block)) { insertParagraphAfter(block); return; }
+    const cut = cutBlockTailAtCaret(block);
+    if (!cut) { insertParagraphAfter(block); return; }
+    const afterHas = hasRenderableContent(cut.afterFrag);
+    if (!afterHas) {
+      insertParagraphAfter(block);
+      return;
+    }
+    if (!cut.beforeHas) {
+      // 光标在标题开头：内容还原回原标题，在其上方插入空段落
+      block.innerHTML = '';
+      block.appendChild(cut.afterFrag);
+      cleanEmptyInline(block);
+      pruneEmptyText(block);
+      if (!hasRenderableContent(block)) block.innerHTML = '<br>';
+      const np = document.createElement('p');
+      np.innerHTML = '<br>';
+      block.parentNode.insertBefore(np, block);
+      placeCaretAtStart(np);
+      return;
+    }
+    // 光标在标题中间：光标后的内容成为同级新标题（保留内容自身的行内格式）
+    const nh = document.createElement(block.tagName.toLowerCase());
+    nh.appendChild(cut.afterFrag);
+    cleanEmptyInline(nh);
+    pruneEmptyText(nh);
+    if (!hasRenderableContent(nh)) nh.innerHTML = '<br>';
+    block.parentNode.insertBefore(nh, block.nextSibling);
+    placeCaretAtStart(nh);
   }
 
   // 回车时新段落不应继承光标处激活的行内格式：提取尾部内容后若残留
@@ -3345,21 +3393,65 @@
         exitList(li);
         return;
       }
-      // 有内容：默认回车会在 li 里产生换行，我们手动建新 li
+      // 有内容：手动拆分列表项。光标后内容搬到新列表项（同类型延续），
+      // 光标在末尾时新建空列表项；任务列表项的新项同样带未勾选复选框
       e.preventDefault();
+      const isTask = !!li.querySelector('input[type=checkbox]');
+      const cut = cutBlockTailAtCaret(li);
+      if (!cut) return;
+      const afterHas = hasRenderableContent(cut.afterFrag);
+      if (!cut.beforeHas) {
+        // 光标在列表项开头：内容留在原列表项，在其上方插入空列表项
+        const cb = isTask ? li.querySelector('input[type=checkbox]') : null;
+        li.innerHTML = '';
+        if (cb) li.appendChild(cb);
+        if (afterHas) li.appendChild(cut.afterFrag);
+        cleanEmptyInline(li);
+        pruneEmptyText(li);
+        if (!hasRenderableContent(li)) li.innerHTML = '<br>';
+        const prev = document.createElement('li');
+        if (isTask) {
+          prev.className = 'task';
+          const cb2 = document.createElement('input');
+          cb2.type = 'checkbox';
+          prev.appendChild(cb2);
+          prev.appendChild(document.createTextNode('\u200b'));
+        } else {
+          prev.innerHTML = '<br>';
+        }
+        li.parentNode.insertBefore(prev, li);
+        if (isTask) placeCaretAtTextOffset(prev, 1); else placeCaretAtStart(prev);
+        markDirty();
+        return;
+      }
       const newLi = document.createElement('li');
-      newLi.innerHTML = '<br>';
+      if (isTask) {
+        newLi.className = 'task';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        newLi.appendChild(cb);
+      }
+      if (afterHas) newLi.appendChild(cut.afterFrag);
+      cleanEmptyInline(newLi);
+      pruneEmptyText(newLi);
+      if (isTask) {
+        if (!afterHas) newLi.appendChild(document.createTextNode('\u200b'));
+      } else if (!hasRenderableContent(newLi)) {
+        newLi.innerHTML = '<br>';
+      }
       li.parentNode.insertBefore(newLi, li.nextSibling);
-      placeCaretAtStart(newLi);
+      if (isTask) placeCaretAtTextOffset(newLi, afterHas ? 0 : 1);
+      else placeCaretAtStart(newLi);
       markDirty();
       return;
     }
 
     const tag = block.tagName.toLowerCase();
     if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') {
-      // 标题回车 -> 新建段落（插到标题后）
+      // 标题回车：在光标处截断标题——中间回车拆成两个同级标题，
+      // 末尾回车在下方新建段落，开头回车在上方补空段落
       e.preventDefault();
-      insertParagraphAfter(block);
+      splitHeading(block);
       buildOutline();
       markDirty();
       return;
@@ -6123,6 +6215,83 @@
       sel.removeAllRanges(); sel.addRange(rng);
       splitParagraph(editor.firstChild);
       check('段落尾回车新段带 br 占位', editor.innerHTML === '<p>hello</p><p><br></p>', editor.innerHTML);
+      // 15b. 回车截断：标题 / 段落 / 列表项中间回车拆成两块
+      editor.innerHTML = '<h2>一段文字</h2>';
+      rng = document.createRange();
+      rng.setStart(editor.firstChild.firstChild, 2); rng.collapse(true);
+      sel.removeAllRanges(); sel.addRange(rng);
+      handleEnter({ preventDefault: function () {} }, currentBlock());
+      check('标题中间回车: 截断为两个同级标题',
+        editor.innerHTML === '<h2>一段</h2><h2>文字</h2>' && getMarkdown() === '## 一段\n\n## 文字', editor.innerHTML + ' | ' + getMarkdown());
+      check('标题中间回车: 光标落在新标题开头',
+        sel.anchorNode === editor.lastChild && sel.anchorOffset === 0, sel.anchorNode && sel.anchorNode.nodeName);
+
+      editor.innerHTML = '<h2>标题</h2>';
+      rng = document.createRange();
+      rng.selectNodeContents(editor.firstChild); rng.collapse(false);
+      sel.removeAllRanges(); sel.addRange(rng);
+      handleEnter({ preventDefault: function () {} }, currentBlock());
+      check('标题末尾回车: 下方新建普通段落',
+        editor.innerHTML === '<h2>标题</h2><p><br></p>' && sel.anchorNode === editor.lastChild, editor.innerHTML);
+
+      editor.innerHTML = '<h2>标题</h2>';
+      rng = document.createRange();
+      rng.setStart(editor.firstChild.firstChild, 0); rng.collapse(true);
+      sel.removeAllRanges(); sel.addRange(rng);
+      handleEnter({ preventDefault: function () {} }, currentBlock());
+      check('标题开头回车: 上方插入空段落且原标题不变',
+        editor.innerHTML === '<p><br></p><h2>标题</h2>' && sel.anchorNode === editor.firstChild, editor.innerHTML);
+
+      editor.innerHTML = '<h2><strong>粗体文字</strong></h2>';
+      rng = document.createRange();
+      rng.setStart(editor.firstChild.firstChild.firstChild, 2); rng.collapse(true);
+      sel.removeAllRanges(); sel.addRange(rng);
+      handleEnter({ preventDefault: function () {} }, currentBlock());
+      check('标题中间回车: 保留行内格式',
+        getMarkdown() === '## **粗体**\n\n## **文字**', editor.innerHTML + ' | ' + getMarkdown());
+
+      editor.innerHTML = '<p>一段文字</p>';
+      rng = document.createRange();
+      rng.setStart(editor.firstChild.firstChild, 2); rng.collapse(true);
+      sel.removeAllRanges(); sel.addRange(rng);
+      handleEnter({ preventDefault: function () {} }, currentBlock());
+      check('段落中间回车: 截断为两个段落',
+        editor.innerHTML === '<p>一段</p><p>文字</p>' && sel.anchorNode === editor.lastChild, editor.innerHTML);
+
+      editor.innerHTML = '<ul><li>甲乙丙</li></ul>';
+      rng = document.createRange();
+      rng.setStart(editor.querySelector('li').firstChild, 1); rng.collapse(true);
+      sel.removeAllRanges(); sel.addRange(rng);
+      handleEnter({ preventDefault: function () {} }, currentBlock());
+      check('列表项中间回车: 截断为两个列表项',
+        editor.querySelectorAll('ul li').length === 2 &&
+        editor.querySelectorAll('ul li')[0].textContent === '甲' &&
+        editor.querySelectorAll('ul li')[1].textContent === '乙丙' &&
+        getMarkdown() === '- 甲\n- 乙丙', editor.innerHTML + ' | ' + getMarkdown());
+      check('列表项中间回车: 光标落在新列表项开头',
+        sel.anchorNode === editor.querySelectorAll('ul li')[1], sel.anchorNode && sel.anchorNode.nodeName);
+
+      editor.innerHTML = '<ul><li class="task"><input type="checkbox" checked>甲乙</li></ul>';
+      rng = document.createRange();
+      rng.setStart(editor.querySelector('li').lastChild, 1); rng.collapse(true);
+      sel.removeAllRanges(); sel.addRange(rng);
+      handleEnter({ preventDefault: function () {} }, currentBlock());
+      const taskLis = editor.querySelectorAll('ul li');
+      check('任务项中间回车: 拆成两个任务项且新项未勾选',
+        taskLis.length === 2 && taskLis[0].querySelector('input').checked &&
+        !taskLis[1].querySelector('input').checked &&
+        taskLis[0].textContent.replace(/\u200b/g, '') === '甲' &&
+        taskLis[1].textContent.replace(/\u200b/g, '') === '乙' &&
+        getMarkdown() === '- [x] 甲\n- [ ] 乙', editor.innerHTML + ' | ' + getMarkdown());
+
+      editor.innerHTML = '<ul><li>甲乙</li></ul>';
+      rng = document.createRange();
+      rng.selectNodeContents(editor.querySelector('li')); rng.collapse(false);
+      sel.removeAllRanges(); sel.addRange(rng);
+      handleEnter({ preventDefault: function () {} }, currentBlock());
+      check('列表项末尾回车: 新建空列表项',
+        editor.querySelectorAll('ul li').length === 2 && editor.querySelectorAll('ul li')[1].innerHTML === '<br>' &&
+        sel.anchorNode === editor.querySelectorAll('ul li')[1], editor.innerHTML);
       // 16. 全选判定与清空：全选删除后为单一空段落
       editor.innerHTML = '<h1>标题</h1><p>正文</p><ul><li>项</li></ul><pre><code>x</code></pre>';
       rng = document.createRange();
